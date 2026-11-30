@@ -6685,7 +6685,7 @@ def rtl_direction_option():
     return opt
 
 
-APP_VERSION = "2.44.2"
+APP_VERSION = "2.44.3"
 DEFAULT_UPDATE_URL = "https://raw.githubusercontent.com/not-sal/5belan/main/update.json"  # set once, e.g. https://raw.githubusercontent.com/OWNER/REPO/main/update.json
 UPDATE_ALLOWED_EXT = {".py", ".png", ".ico", ".txt", ".json", ".md"}
 UPDATE_SOURCE_FILE = os.path.join(BASE_DIR, "update_source.txt")
@@ -20597,6 +20597,19 @@ class App(QMainWindow):
                         retried = True
                         use_tools = False
                         put("warn", "هذي المحادثة قديمة وما تدعم ملفات الجهاز، فأرسلت الطلب بدونها. ابدأ محادثة جديدة لو تبيها.")
+                        continue
+                    if e.code == 400 and web_on and re.search(r"user input too long|deepseek_web|deepseek_read|server tool", detail, re.I):
+                        # DeepSeek's built-in web tools take at most 32768 tokens in the last message (a big attached file goes over):
+                        # go on with the same search and page reading through ordinary tools, which have no such limit
+                        web_on = False
+                        if runner is not None and not runner.web_fn:
+                            runner.web_fn = True
+                        put("note", "رسالتك طويلة على البحث المدمج في DeepSeek، فكمّلت بالبحث العادي.")
+                        continue
+                    if e.code == 400 and not ctx_retried and re.search(r"context|maximum context|too long", detail, re.I):
+                        ctx_retried = True
+                        self.shrink_messages(messages)
+                        put("warn", "المحادثة طويلة جداً، قصّرت النتائج القديمة وأعيد المحاولة...")
                         continue
                     if net_looks_blocked(e.code, detail):
                         put("err", "شبكة الشركة منعت الاتصال بـ DeepSeek (HTTP %s). طلعت لك نافذة فيها التفاصيل وتقدر تنسخها." % e.code)

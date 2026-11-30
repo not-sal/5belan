@@ -1,10 +1,10 @@
 {
-  "version": "2.44.2",
-  "notes": "تكلفة البحث وقراءة الروابط ما تنحسب بعد 18 نوفمبر لأن ديب سيك ألغت رسومها",
+  "version": "2.44.3",
+  "notes": "إصلاح: رسالة طويلة (ملف كبير مرفق) كانت تطلع خطأ «user input too long ... 32768 tokens». الحين يكمل الرد عادي بالبحث العادي بدل البحث المدمج",
   "files": [
     {
       "name": "deepseek_chat.py",
-      "sha256": "06b5a58783eda69c8b463c8befa2d362a0b0477d3e9a86ad2bf53ffbd724f78d"
+      "sha256": "df770a888f5e80c7fc5fcc2a583e070d7c8e900de6d09b81ea235e5576cd9d02"
     },
     {
       "name": "guard.py",
