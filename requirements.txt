@@ -9,3 +9,5 @@ arabic-reshaper
 python-bidi
 python-pptx
 pyarabic
+pillow
+comtypes; sys_platform == "win32"

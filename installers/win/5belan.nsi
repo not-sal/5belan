@@ -122,7 +122,7 @@ Section "5belan" SecMain
   DetailPrint "Installing packages. This is the slow step, please wait..."
   nsExec::ExecToLog '"$INSTDIR\.venv\Scripts\python.exe" -m pip install --disable-pip-version-check --progress-bar off --upgrade pip'
   Pop $0
-  nsExec::ExecToLog '"$INSTDIR\.venv\Scripts\python.exe" -m pip install --disable-pip-version-check --progress-bar off PySide6-Essentials PySide6-Addons pypdf python-docx openpyxl matplotlib arabic-reshaper python-bidi'
+  nsExec::ExecToLog '"$INSTDIR\.venv\Scripts\python.exe" -m pip install --disable-pip-version-check --progress-bar off PySide6-Essentials PySide6-Addons pypdf python-docx openpyxl matplotlib arabic-reshaper python-bidi python-pptx pyarabic comtypes'
   Pop $0
   ${If} $0 != "0"
     MessageBox MB_ICONSTOP "Package installation failed (code $0). Check your internet connection and run the installer again."
