@@ -7959,7 +7959,7 @@ def rtl_direction_option():
     return opt
 
 
-APP_VERSION = "2.48.1"
+APP_VERSION = "2.49.0"
 DEFAULT_UPDATE_URL = "https://raw.githubusercontent.com/not-sal/5belan/main/update.json"  # set once, e.g. https://raw.githubusercontent.com/OWNER/REPO/main/update.json
 UPDATE_ALLOWED_EXT = {".py", ".png", ".ico", ".txt", ".json", ".md"}
 UPDATE_SOURCE_FILE = os.path.join(BASE_DIR, "update_source.txt")
@@ -7987,9 +7987,111 @@ def bidi_fix(text):
         s = m.group(0)
         core = s.rstrip(_LAT_TRAIL)
         tail = s[len(core):]
-        return (_LRI + core + _PDI + tail) if core else s
+        head = ""
+        while core[:1] in ("(", "[") and {"(": ")", "[": "]"}[core[0]] not in core:  # «(45 ألف)»: the bracket belongs to the Arabic sentence
+            head, core = head + core[0], core[1:]
+        if core[:1] == "(" and tail[:1] == ")" and core.count("(") > core.count(")"):
+            core, tail = core + ")", tail[1:]
+        return (head + _LRI + core + _PDI + tail) if core else s
 
     return "\n".join(_LAT_RUN.sub(rep, ln) if _AR_ANY.search(ln) else ln for ln in text.split("\n"))
+
+
+# ---------- the small part of Markdown that replies use ----------
+MD_INLINE_RE = re.compile(
+    r"(?P<c>`+)(?P<ct>[^`\n]+?)(?P=c)(?!`)"                                                     # `code`
+    r"|(?<![\\/*A-Za-z0-9])\*\*(?P<b>[^\s*/](?:[^\n]*?[^\s*/(\\])?)\*\*(?![/*])"                 # **bold**, not globs like src/**/*.py
+    r"|(?<![\\\w])__(?P<u>[^\s_](?:[^\n]*?[^\s_])?)__(?!\w)"                                     # __bold__, not __init__.py (see md_inline)
+    r"|(?<![\\/*\w)])\*(?P<i>[^\s*/](?:[^*\n]*?[^\s*/\\])?)\*(?![\w*/])")                         # *italic*, not 2*3*4
+MD_HEAD_RE = re.compile(r"^ {0,3}(#{1,6})\s+(.+?)\s*#*\s*$")
+MD_BULLET_RE = re.compile(r"^(\s*)[-*]\s+(?=\S)")
+MD_RULE_RE = re.compile(r"^ {0,3}(?:-{3,}|\*{3,}|_{3,}|(?:[-*_] ){2,}[-*_])\s*$")
+MD_TSEP_RE = re.compile(r"^\s*\|?\s*:?-{2,}:?\s*(?:\|\s*:?-{2,}:?\s*)*\|?\s*$")
+
+
+def md_inline(text, style=""):
+    """'a **b** `c`' -> [(text, style)], style made of the letters b (bold), i (italic) and c (code)."""
+    out, pos = [], 0
+    for m in MD_INLINE_RE.finditer(text):
+        if m.group("u") is not None and re.fullmatch(r"[a-z0-9_]+", m.group("u")):
+            continue  # __init__, __name__
+        if m.start() > pos:
+            out.append((text[pos:m.start()], style))
+        if m.group("ct") is not None:
+            out.append((m.group("ct"), style + "c"))
+        elif m.group("i") is not None:
+            out += md_inline(m.group("i"), style + "i")
+        else:
+            out += md_inline(m.group("b") if m.group("b") is not None else m.group("u"), style + "b")
+        pos = m.end()
+    if pos < len(text):
+        out.append((text[pos:], style))
+    return out
+
+
+def md_runs(text, style=""):
+    """md_inline with the direction marks of bidi_fix, worked out on the whole line so a bold word does not split an English phrase."""
+    runs = md_inline(text, style)
+    flat = "".join(t for t, _s in runs)
+    fixed = bidi_fix(flat)
+    if fixed == flat:
+        return runs
+    styles = [st for t, st in runs for _ch in t]
+    out, p = [], 0
+    for ch in fixed:
+        if p < len(flat) and ch == flat[p]:
+            st, p = styles[p], p + 1
+        else:  # an added mark: the opening one goes with the next letter, the closing one with the last
+            st = styles[min(p, len(styles) - 1)] if ch == _LRI else styles[max(0, p - 1)]
+        if out and out[-1][1] == st:
+            out[-1][0].append(ch)
+        else:
+            out.append(([ch], st))
+    return [("".join(t), st) for t, st in out]
+
+
+def md_cells(line):
+    line = line.strip()
+    line = line[1:] if line.startswith("|") else line
+    line = line[:-1] if line.endswith("|") and not line.endswith("\\|") else line
+    parts, cur, code = [], "", False
+    for i, ch in enumerate(line):
+        if ch == "`":
+            code = not code
+        if ch == "|" and not code and line[i - 1:i] != "\\":
+            parts.append(cur)
+            cur = ""
+        else:
+            cur = cur[:-1] + ch if ch == "|" and not code else cur + ch
+    return [p.strip() for p in parts + [cur]]
+
+
+def md_blocks(text):
+    """A reply's text as [(kind, value)]: text (line), head ((level, line)), item ((depth, line)), quote (line), rule, table (rows)."""
+    lines, out, i = text.split("\n"), [], 0
+    while i < len(lines):
+        ln = lines[i]
+        if "|" in ln and i + 1 < len(lines) and "|" in lines[i + 1] and MD_TSEP_RE.match(lines[i + 1]) and len(md_cells(ln)) == len(md_cells(lines[i + 1])):
+            rows, i = [md_cells(ln)], i + 2
+            while i < len(lines) and "|" in lines[i] and lines[i].strip():
+                rows.append(md_cells(lines[i]))
+                i += 1
+            n = len(rows[0])
+            out.append(("table", [(r + [""] * n)[:n] for r in rows]))
+            continue
+        h, b = MD_HEAD_RE.match(ln), MD_BULLET_RE.match(ln)
+        if MD_RULE_RE.match(ln):
+            out.append(("rule", ""))
+        elif h:
+            out.append(("head", (len(h.group(1)), h.group(2))))
+        elif b:
+            out.append(("item", (min(4, len(b.group(1).expandtabs(4)) // 2), ln[b.end():])))
+        elif re.match(r"^ {0,3}>\s?", ln):
+            out.append(("quote", re.sub(r"^ {0,3}>\s?", "", ln)))
+        else:
+            out.append(("text", ln))
+        i += 1
+    return out
 
 
 # ---------- opening files in the default program (any OS) ----------
@@ -8677,7 +8779,12 @@ class ChatView(QTextBrowser):
     def selected_text(self):
         if self.has_visual_selection():
             parts = []
-            last_blk = None
+            grid = None  # the table row being read: (table, row, {column: text})
+
+            def flush():
+                if grid is not None:
+                    parts.append(("\n" if parts else "") + "\t".join(grid[2][k] for k in sorted(grid[2])))
+
             for blk, tl, line, x0, x1 in self._ordered():
                 txt = blk.text()
                 ox = self._origin(blk, tl).x()
@@ -8690,9 +8797,21 @@ class ChatView(QTextBrowser):
                     if x0 - 0.5 <= c <= x1 + 0.5 and i < len(txt):
                         chars.append(txt[i])
                 s = "".join(chars).replace("￼", "")
+                tb = QTextCursor(blk).currentTable()
+                if tb is not None and tb.format().hasProperty(self.GRID_PROP):
+                    cell = tb.cellAt(blk.position())
+                    col = cell.column() if int(tb.format().property(self.GRID_PROP)) == 1 else -cell.column()
+                    if grid is None or grid[0] != tb.objectIndex() or grid[1] != cell.row():
+                        flush()
+                        grid = (tb.objectIndex(), cell.row(), {})
+                    grid[2][col] = (grid[2].get(col, "") + " " + s).strip()
+                    continue
+                flush()
+                grid = None
                 if s.strip() or s:
                     sep = "\n"
                     parts.append((sep if parts else "") + s)
+            flush()
             return strip_bidi("".join(parts)).replace(" ", "\n").replace(" ", "\n")
         return strip_bidi(self.textCursor().selectedText()).replace(" ", "\n").replace(" ", "\n")
 
@@ -8730,6 +8849,7 @@ class ChatView(QTextBrowser):
             QApplication.clipboard().setText(t)
 
     # ----- painting
+    GRID_PROP = int(QTextFormat.UserProperty) + 22  # marks a table of a reply: 1 = first column on the left, 2 = on the right
     BOX_PROP = int(QTextFormat.UserProperty) + 21  # marks a table (1 = my message) or a block (2 = code) that gets a rounded box
 
     SPEAKER_HUES = (205, 25, 285, 140, 340, 50, 175, 245)  # box kinds 10.. : one colour per room member
@@ -19809,12 +19929,97 @@ class App(QMainWindow):
                 f.setForeground(QColor(THEMES[self.theme]["dim"]))
             cc.insertText(ln[:400] or " ", f)
 
-    @staticmethod
-    def _airy(c):
-        """Looser line spacing for the text written next (new lines in it keep this block format)."""
-        bf = QTextBlockFormat()
-        bf.setLineHeight(150, QTextBlockFormat.LineHeightTypes.ProportionalHeight.value)
-        c.mergeBlockFormat(bf)
+    def _md_fmt(self, style, level=0, base="bot"):
+        key = (style, level, base)
+        f = self._md_fmts.get(key)
+        if f is None:
+            f = QTextCharFormat(self.fmt[base])
+            if "b" in style or level:
+                f.setFontWeight(QFont.Weight.Bold)
+            if "i" in style:
+                f.setFontItalic(True)
+            if level:
+                f.setFontPointSize(self.view.font().pointSizeF() + {1: 5, 2: 3, 3: 1.5}.get(level, 0.5))
+            if "c" in style:
+                f.setFontFamilies(["Consolas", "DejaVu Sans Mono", "Courier New", "monospace"])
+                f.setBackground(QColor(THEMES[self.theme]["bubble"]))
+            self._md_fmts[key] = f
+        return f
+
+    def _md_line(self, c, text, style="", level=0, base="bot"):
+        for t, st in md_runs(text, style):
+            if "i" in st and _AR_ANY.search(t):
+                st = st.replace("i", "")  # Arabic has no slanted letters: Qt would take an odd font
+            c.insertText(t, self._md_fmt(st, level, base))
+
+    def _md_table(self, c, rows):
+        col = THEMES[self.theme]
+        tf = QTextTableFormat()
+        tf.setBorder(1)
+        tf.setBorderBrush(QColor(col["border"]))
+        tf.setBorderStyle(QTextTableFormat.BorderStyle.BorderStyle_Solid)
+        tf.setBorderCollapse(True)
+        tf.setCellPadding(7)
+        tf.setCellSpacing(0)
+        tf.setTopMargin(8)
+        tf.setBottomMargin(8)
+        rtl = any(_AR_ANY.search(x) for x in rows[0]) or not any(re.search("[A-Za-z]", x) for x in rows[0])
+        tf.setProperty(ChatView.GRID_PROP, 2 if rtl else 1)
+        if rtl:  # Qt always puts the first column on the left
+            rows = [r[::-1] for r in rows]
+            tf.setAlignment(Qt.AlignRight)
+        table = c.insertTable(len(rows), len(rows[0]), tf)
+        for i, r in enumerate(rows):
+            for j, x in enumerate(r):
+                cell = table.cellAt(i, j)
+                if i == 0:
+                    cf = cell.format()
+                    cf.setBackground(QColor(col["bubble"]))
+                    cell.setFormat(cf)
+                cc = cell.firstCursorPosition()
+                bf = QTextBlockFormat()
+                bf.setAlignment(Qt.AlignRight | Qt.AlignAbsolute if rtl else Qt.AlignLeft | Qt.AlignAbsolute)
+                cc.setBlockFormat(bf)
+                self._md_line(cc, re.sub(r"<br\s*/?>", "\u2028", x), "b" if i == 0 else "")
+        c.setPosition(table.lastPosition() + 1)
+
+    def insert_md(self, c, text):
+        """Write text with its bold, headings, lists, quotes and tables. The first line goes into the block the cursor is in."""
+        self._md_fmts = {}
+        plain = QTextBlockFormat()
+        plain.setLineHeight(150, QTextBlockFormat.LineHeightTypes.ProportionalHeight.value)
+        fresh = True  # the cursor is in a block that nothing was written to yet
+        for kind, v in md_blocks(text):
+            bf = QTextBlockFormat(plain)
+            if kind == "head":
+                bf.setTopMargin(10)
+                bf.setBottomMargin(2)
+            elif kind == "item" and v[0]:
+                bf.setIndent(v[0])
+            elif kind == "quote":
+                bf.setIndent(1)
+            if fresh:
+                c.mergeBlockFormat(bf)
+            else:
+                c.insertBlock(bf, QTextCharFormat())
+            fresh = False
+            if kind == "table":
+                self._md_table(c, v)
+                fresh = True
+            elif kind == "head":
+                self._md_line(c, v[1], "b", v[0])
+            elif kind == "item":
+                # the direction of a line follows its first letter, and a bullet has none
+                self._md_line(c, "•  " + v[1])
+            elif kind == "quote":
+                self._md_line(c, v, "", 0, "dim")
+            elif kind == "rule":
+                c.insertText("─" * 24, self.fmt["dim"])
+                if _AR_ANY.search(text):
+                    bf.setAlignment(Qt.AlignRight | Qt.AlignAbsolute)
+                    c.setBlockFormat(bf)
+            elif v:
+                self._md_line(c, v)
 
     def insert_rich_body(self, c, body, mid):
         """Insert a reply body, turning ``` fenced blocks into copyable command/code boxes."""
@@ -19823,15 +20028,13 @@ class App(QMainWindow):
         for m in CODE_FENCE_RE.finditer(body):
             pre = body[pos:m.start()]
             if pre:
-                self._airy(c)
-                c.insertText(bidi_fix(pre), self.fmt["bot"])
+                self.insert_md(c, pre)
             self._insert_code_block(c, m.group(2), (m.group(1) or "").strip(), "%sc%d" % (mid, idx))
             idx += 1
             pos = m.end()
         tail = body[pos:]
         if tail:
-            self._airy(c)
-            c.insertText(bidi_fix(tail), self.fmt["bot"])
+            self.insert_md(c, tail)
 
     def _insert_code_block(self, c, code, lang, cid):
         self.copy_store[cid] = code
@@ -24597,9 +24800,12 @@ class App(QMainWindow):
         elif self.live_dirty and self.live is not None:
             # redrawing rebuilds the whole reply, so on long runs do it less often (this was freezing the window)
             gap = min(1.2, 0.12 + 0.004 * len(self.live["steps"]) + (0.3 if "live" in self.open_acts else 0))
+            gap = max(gap, min(4.0, 4 * getattr(self, "_redraw_cost", 0)))  # a long reply with many tables takes longer to draw
             if time.time() - getattr(self, "_last_redraw", 0) >= gap:
-                self._last_redraw = time.time()
+                t_draw = time.time()
                 self.redraw_live()
+                self._last_redraw = time.time()
+                self._redraw_cost = self._last_redraw - t_draw
 
     def _at_bottom(self):
         sb = self.view.verticalScrollBar()
