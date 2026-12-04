@@ -7959,7 +7959,7 @@ def rtl_direction_option():
     return opt
 
 
-APP_VERSION = "2.48.0"
+APP_VERSION = "2.48.1"
 DEFAULT_UPDATE_URL = "https://raw.githubusercontent.com/not-sal/5belan/main/update.json"  # set once, e.g. https://raw.githubusercontent.com/OWNER/REPO/main/update.json
 UPDATE_ALLOWED_EXT = {".py", ".png", ".ico", ".txt", ".json", ".md"}
 UPDATE_SOURCE_FILE = os.path.join(BASE_DIR, "update_source.txt")
@@ -9756,7 +9756,9 @@ class AppSettingsDialog(QDialog):
         h4.setObjectName("h2")
         lay.addWidget(h4)
         row2 = QHBoxLayout()
-        row2.addWidget(QLabel("محادثاتك محفوظة في: " + DATA_DIR), 1)
+        where = QLabel("محادثاتك محفوظة في: " + DATA_DIR.replace(os.sep, os.sep + "\u200b"))  # a long folder wraps instead of pushing the button out of the window
+        where.setWordWrap(True)
+        row2.addWidget(where, 1)
         b2 = QPushButton("استيراد محادثات (كلود، ChatGPT، خبيلان)…")
         b2.clicked.connect(self._import)
         row2.addWidget(b2)
@@ -11298,6 +11300,10 @@ def _claude_chat_msgs(conv):
     return out
 
 
+def chats_word(n):
+    return "محادثة وحدة" if n == 1 else "محادثتين" if n == 2 else "%d %s" % (n, "محادثات" if 3 <= n % 100 <= 10 else "محادثة")
+
+
 def read_chats_file(path):
     """Chats of a file someone brings to 5belan: its own chats.json or «حفظ كل المحادثات» ZIP, or an export of Claude / ChatGPT
     (the .zip or the conversations.json inside it), or a transcript. Returns a list of chats ready for App.chats."""
@@ -11360,7 +11366,7 @@ class ImportChatsDialog(QDialog):
         self.chats = sorted(chats, key=lambda c: -float(c.get("updated") or 0))
         lay = QVBoxLayout(self)
         src = {"claude": " من كلود", "chatgpt": " من ChatGPT"}.get(self.chats[0].get("src"), "")
-        lab = QLabel("لقيت %d محادثة%s. شيل الصح عن اللي ما تبيها:" % (len(self.chats), src))
+        lab = QLabel("لقيت %s%s. شيل الصح عن اللي ما تبيها:" % (chats_word(len(self.chats)), src))
         lab.setWordWrap(True)
         lay.addWidget(lab)
         self.find = QLineEdit()
@@ -11412,7 +11418,7 @@ class ImportChatsDialog(QDialog):
 
     def count(self):
         n = len(self.picked())
-        self.ok.setText("استورد %d محادثة" % n)
+        self.ok.setText(("استورد " + chats_word(n)) if n else "استورد")
         self.ok.setEnabled(n > 0)
 
 
@@ -18536,7 +18542,7 @@ class App(QMainWindow):
                     shutil.copytree(sub, os.path.join(DATA_DIR, "files", c["id"]), dirs_exist_ok=True)
             self.persist()
             self.refresh_list()
-            QMessageBox.information(self, "استيراد", "تم استيراد %d محادثة. تلقاها في قائمة المحادثات." % len(picked))
+            QMessageBox.information(self, "استيراد", "تم استيراد %s. تلقاها في قائمة المحادثات." % chats_word(len(picked)))
         except Exception as e:
             QMessageBox.warning(self, "استيراد", "تعذّر الاستيراد:\n%s" % e)
 
