@@ -7959,7 +7959,7 @@ def rtl_direction_option():
     return opt
 
 
-APP_VERSION = "2.47.0"
+APP_VERSION = "2.48.0"
 DEFAULT_UPDATE_URL = "https://raw.githubusercontent.com/not-sal/5belan/main/update.json"  # set once, e.g. https://raw.githubusercontent.com/OWNER/REPO/main/update.json
 UPDATE_ALLOWED_EXT = {".py", ".png", ".ico", ".txt", ".json", ".md"}
 UPDATE_SOURCE_FILE = os.path.join(BASE_DIR, "update_source.txt")
@@ -9757,7 +9757,7 @@ class AppSettingsDialog(QDialog):
         lay.addWidget(h4)
         row2 = QHBoxLayout()
         row2.addWidget(QLabel("محادثاتك محفوظة في: " + DATA_DIR), 1)
-        b2 = QPushButton("استيراد محادثات من ملف…")
+        b2 = QPushButton("استيراد محادثات (كلود، ChatGPT، خبيلان)…")
         b2.clicked.connect(self._import)
         row2.addWidget(b2)
         lay.addLayout(row2)
@@ -11265,6 +11265,155 @@ def parse_external_chats(path):
     if not convs:
         raise ValueError("ما لقيت محادثة مفهومة بالملف")
     return convs
+
+
+def _iso_time(v):
+    """Seconds from a number or an ISO text like 2026-01-31T10:20:30.123Z; 0 when it is neither."""
+    import datetime
+    if isinstance(v, (int, float)):
+        return float(v)
+    try:
+        return datetime.datetime.fromisoformat(str(v).strip().replace("Z", "+00:00")).timestamp()
+    except (ValueError, OverflowError, OSError):
+        return 0.0
+
+
+def _claude_chat_msgs(conv):
+    """Like _claude_msgs, for a chat of its own: joins the text parts, keeps the text of attached documents and the files' names."""
+    out = []
+    for m in conv.get("chat_messages") or []:
+        parts = [str(b.get("text") or "") for b in m.get("content") or [] if isinstance(b, dict) and b.get("type") == "text"] if isinstance(m.get("content"), list) else []
+        text = "\n\n".join(p for p in parts if p.strip()).strip() or str(m.get("text") or "").strip()
+        atts = [a for a in m.get("attachments") or [] if isinstance(a, dict)]
+        names = [str(a.get("file_name") or "") for a in atts + [f for f in m.get("files") or [] if isinstance(f, dict)]]
+        names = [n for i, n in enumerate(names) if n and n not in names[:i]]
+        docs = "".join("\n\n[%s]\n%s" % (a.get("file_name") or "ملف", a["extracted_content"]) for a in atts if str(a.get("extracted_content") or "").strip())
+        if not text and not docs and not names:
+            continue
+        if m.get("sender") in ("human", "user"):
+            lost = "" if docs or not names else "\n\n[ملفات كانت مرفقة ولا انتقلت: %s]" % "، ".join(names)
+            out.append({"role": "user", "content": (text + docs + lost).strip(), "shown": text or "، ".join(names), "names": names})
+        elif text:
+            out.append({"role": "assistant", "content": text})
+    return out
+
+
+def read_chats_file(path):
+    """Chats of a file someone brings to 5belan: its own chats.json or «حفظ كل المحادثات» ZIP, or an export of Claude / ChatGPT
+    (the .zip or the conversations.json inside it), or a transcript. Returns a list of chats ready for App.chats."""
+    raws = []
+    if zipfile.is_zipfile(path):
+        with zipfile.ZipFile(path) as z:
+            for n in z.namelist():
+                if re.search(r"(^|/)(chats|conversations[-_\d]*)\.json$", n, re.I):
+                    raws.append(z.read(n))
+        if not raws:
+            raise ValueError("الملف المضغوط ما فيه محادثات. لازم يكون فيه conversations.json")
+    else:
+        with open(path, "rb") as f:
+            raws.append(f.read())
+    out = []
+    for raw in raws:
+        try:
+            data = json.loads(decode_text(raw))
+        except ValueError:
+            data = None
+        items = data if isinstance(data, list) else ([data] if isinstance(data, dict) else [])
+        for it in items:
+            if not isinstance(it, dict):
+                continue
+            if it.get("id") and isinstance(it.get("msgs"), list):  # 5belan's own format
+                out.append(it)
+                continue
+            if it.get("chat_messages") is not None:
+                src, key, msgs, title = "claude", it.get("uuid"), _claude_chat_msgs(it), it.get("name")
+                t = _iso_time(it.get("updated_at")) or _iso_time(it.get("created_at"))
+            elif it.get("mapping"):
+                src, key, msgs, title = "chatgpt", it.get("conversation_id") or it.get("id"), _chatgpt_msgs(it), it.get("title")
+                t = _iso_time(it.get("update_time")) or _iso_time(it.get("create_time"))
+            else:
+                continue
+            if msgs:
+                first = next((m.get("shown") or m["content"] for m in msgs if m["role"] == "user"), "")
+                key = re.sub(r"[^A-Za-z0-9]", "", str(key or "")) or hashlib.sha1(json.dumps(msgs, ensure_ascii=False).encode("utf-8")).hexdigest()
+                out.append({"id": "%s_%s" % (src, key[:40]), "title": str(title or "").strip()[:80] or _clean_title(first, 60) or "محادثة",
+                            "updated": t or time.time(), "src": src, "msgs": msgs})
+    if not out and len(raws) == 1 and not zipfile.is_zipfile(path):
+        for c in parse_external_chats(path):  # a transcript or a bare list of messages
+            out.append({"id": "file_" + hashlib.sha1(json.dumps(c["msgs"], ensure_ascii=False).encode("utf-8")).hexdigest()[:24],
+                        "title": c["title"][:80], "updated": time.time(), "src": "file", "msgs": c["msgs"]})
+    for c in out:
+        for m in c["msgs"]:
+            if c.get("src") and m["role"] == "user":
+                m.setdefault("shown", m["content"])
+                m.setdefault("names", [])
+    return out
+
+
+class ImportChatsDialog(QDialog):
+    """Which of the chats in the file to bring in."""
+
+    def __init__(self, parent, chats):
+        super().__init__(parent)
+        self.setWindowTitle("استيراد المحادثات")
+        self.resize(560, 560)
+        self.chats = sorted(chats, key=lambda c: -float(c.get("updated") or 0))
+        lay = QVBoxLayout(self)
+        src = {"claude": " من كلود", "chatgpt": " من ChatGPT"}.get(self.chats[0].get("src"), "")
+        lab = QLabel("لقيت %d محادثة%s. شيل الصح عن اللي ما تبيها:" % (len(self.chats), src))
+        lab.setWordWrap(True)
+        lay.addWidget(lab)
+        self.find = QLineEdit()
+        self.find.setPlaceholderText("بحث…")
+        self.find.textChanged.connect(self.filter)
+        lay.addWidget(self.find)
+        self.list = QListWidget()
+        for c in self.chats:
+            it = QListWidgetItem("%s   (%s)" % (c.get("title") or "محادثة", time.strftime("%Y-%m-%d", time.localtime(float(c.get("updated") or 0)))))
+            it.setFlags(it.flags() | Qt.ItemIsUserCheckable)
+            it.setCheckState(Qt.Checked)
+            self.list.addItem(it)
+        self.list.itemChanged.connect(lambda _i: self.count())
+        lay.addWidget(self.list, 1)
+        row = QHBoxLayout()
+        for text, on in (("حدد الكل", True), ("شيل الكل", False)):
+            b = QPushButton(text)
+            b.clicked.connect(lambda _c=False, v=on: self.mark(v))
+            row.addWidget(b)
+        row.addStretch(1)
+        lay.addLayout(row)
+        note = QLabel("ينتقل الكلام ونصوص المستندات. الصور والملفات الأصلية ما تجي مع ملف التصدير.")
+        note.setWordWrap(True)
+        if src:
+            lay.addWidget(note)
+        box = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        self.ok = box.button(QDialogButtonBox.StandardButton.Ok)
+        self.ok.setObjectName("primary")
+        box.button(QDialogButtonBox.StandardButton.Cancel).setText("إلغاء")
+        box.accepted.connect(self.accept)
+        box.rejected.connect(self.reject)
+        lay.addWidget(box)
+        self.count()
+
+    def filter(self, text):
+        for i in range(self.list.count()):
+            self.list.item(i).setHidden(text.strip().lower() not in self.list.item(i).text().lower())
+
+    def mark(self, on):
+        self.list.blockSignals(True)
+        for i in range(self.list.count()):
+            if not self.list.item(i).isHidden():
+                self.list.item(i).setCheckState(Qt.Checked if on else Qt.Unchecked)
+        self.list.blockSignals(False)
+        self.count()
+
+    def picked(self):
+        return [c for i, c in enumerate(self.chats) if self.list.item(i).checkState() == Qt.Checked]
+
+    def count(self):
+        n = len(self.picked())
+        self.ok.setText("استورد %d محادثة" % n)
+        self.ok.setEnabled(n > 0)
 
 
 def room_parse_plan(text, room):
@@ -18350,34 +18499,44 @@ class App(QMainWindow):
             self.import_chats()
 
     def import_chats(self):
-        """Merge the chats of another chats.json (an older install or a backup) into this one."""
+        """Bring in chats: an export of Claude or ChatGPT, or the chats of another 5belan (chats.json or its ZIP)."""
         if self.runs:
             QMessageBox.information(self, "استيراد", "انتظر حتى تنتهي الردود الشغالة.")
             return
-        path, _ = QFileDialog.getOpenFileName(self, "اختر ملف chats.json", self.default_dir(), "chats (*.json);;كل الملفات (*.*)")
-        if not path:
+        paths, _ = QFileDialog.getOpenFileNames(self, "اختر ملف التصدير من كلود أو ChatGPT أو خبيلان", self.default_dir(),
+                                                "ملفات المحادثات (*.zip *.json *.txt *.md);;كل الملفات (*.*)")
+        if not paths:
             return
         try:
-            with open(path, "r", encoding="utf-8-sig") as f:
-                data = json.load(f)
-            if not isinstance(data, list):
-                raise ValueError("الملف ليس ملف محادثات")
+            QApplication.setOverrideCursor(Qt.WaitCursor)
+            try:
+                found = [(c, p) for p in paths for c in read_chats_file(p)]
+            finally:
+                QApplication.restoreOverrideCursor()
             have = {c["id"] for c in self.chats}
-            added = 0
-            src_files = os.path.join(os.path.dirname(path), "files")
-            for c in data:
-                if isinstance(c, dict) and c.get("id") and c.get("msgs") is not None and c["id"] not in have:
-                    c.setdefault("title", "محادثة")
-                    c.setdefault("updated", time.time())
-                    self.chats.append(c)
-                    have.add(c["id"])
-                    added += 1
-                    sub = os.path.join(src_files, c["id"])
-                    if os.path.isdir(sub):
-                        shutil.copytree(sub, os.path.join(DATA_DIR, "files", c["id"]), dirs_exist_ok=True)
+            new = {}
+            for c, p in found:
+                if c["id"] not in have:
+                    new.setdefault(c["id"], (c, p))
+            if not new:
+                QMessageBox.information(self, "استيراد", "كل المحادثات اللي بالملف موجودة عندك من قبل." if found else "ما لقيت محادثات في الملف.")
+                return
+            dlg = ImportChatsDialog(self, [c for c, _p in new.values()])
+            if not dlg.exec():
+                return
+            picked = dlg.picked()
+            for c in picked:
+                c.setdefault("title", "محادثة")
+                c.setdefault("updated", time.time())
+                if c.pop("src", None):
+                    c["settings"] = restrictive_settings()
+                self.chats.append(c)
+                sub = os.path.join(os.path.dirname(new[c["id"]][1]), "files", c["id"])
+                if os.path.isdir(sub):
+                    shutil.copytree(sub, os.path.join(DATA_DIR, "files", c["id"]), dirs_exist_ok=True)
             self.persist()
             self.refresh_list()
-            QMessageBox.information(self, "استيراد", "تم استيراد %d محادثة جديدة" % added)
+            QMessageBox.information(self, "استيراد", "تم استيراد %d محادثة. تلقاها في قائمة المحادثات." % len(picked))
         except Exception as e:
             QMessageBox.warning(self, "استيراد", "تعذّر الاستيراد:\n%s" % e)
 
