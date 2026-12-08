@@ -3537,7 +3537,15 @@ def clean_todos(items):
 
 
 # ---------------------------------------------------------------- long conversations (compaction) and jobs that must be finished
-CTX_LIMIT = int(os.environ.get("BELAN_CTX_LIMIT") or 1000000)  # tokens a chat may hold before its older part is replaced by a summary
+CTX_LIMIT = int(os.environ.get("BELAN_CTX_LIMIT") or 1000000)  # tokens the model can read at once (DeepSeek: 1,048,576)
+COMPACT_AT = int(os.environ.get("BELAN_COMPACT_AT") or CTX_LIMIT * 0.8)  # a chat this big gets its older part replaced by a summary
+
+
+def compact_due(size, exact, counted, floor):
+    """Is it time to compact? `exact`: the size comes from DeepSeek's own count; `counted`: this chat was counted before, so the
+    estimate is calibrated. A raw estimate may be too high, so it gets some room, never past what the model can read."""
+    at = COMPACT_AT if exact or counted else COMPACT_AT * 1.1
+    return size >= min(max(at, floor * 1.15), CTX_LIMIT * 0.95)
 CTX_TAIL = min(60000, CTX_LIMIT // 10)  # the newest part of the conversation that stays word for word
 PERSIST_ROUNDS = 5000      # tool rounds when the user said not to stop (TOOL_MAX_ROUNDS otherwise)
 PERSIST_NET_WAITS = 30     # extra one-minute waits for the connection when the user said not to stop
@@ -7959,7 +7967,7 @@ def rtl_direction_option():
     return opt
 
 
-APP_VERSION = "2.49.0"
+APP_VERSION = "2.49.1"
 DEFAULT_UPDATE_URL = "https://raw.githubusercontent.com/not-sal/5belan/main/update.json"  # set once, e.g. https://raw.githubusercontent.com/OWNER/REPO/main/update.json
 UPDATE_ALLOWED_EXT = {".py", ".png", ".ico", ".txt", ".json", ".md"}
 UPDATE_SOURCE_FILE = os.path.join(BASE_DIR, "update_source.txt")
@@ -15967,7 +15975,7 @@ TOUR_STEPS = [
     {"id": "nonstop", "target": "inp", "title": "قل له: لا توقف لين تخلص",
      "body": "• إذا قلت «لا توقف لين تخلص» يكمل لين ينجز المهمة، أو يقول لك بالضبط ليش ما يقدر\n"
              "• خطوات المهمة تطلع لك فوق صندوق الكتابة وتتعلّم وحدة وحدة\n"
-             "• المحادثة تشيل لين مليون توكن، وبعدها ينضغط الكلام القديم في ملخص وتكمل عادي"},
+             "• إذا وصلت المحادثة 800 ألف توكن ينضغط الكلام القديم في ملخص لحاله، وتكمل عادي"},
     {"id": "info", "target": "info_btn", "title": "وش يصير",
      "body": "لوحة على الجنب توريك كل شي عن المحادثة اللي قدامك:\n• وش قاعد يسوي الحين خطوة بخطوة\n• وين يوصل: المجلدات والأوامر والتحكم بالجهاز\n"
              "• كم مستخدم من المليون ومن وين راح، وتقدر تضغط المحادثة بنفسك\n• الملفات اللي سوّاها والتغييرات ومهام الخلفية، وتوقفها من هنا"},
@@ -16787,6 +16795,7 @@ class CtxBar(QWidget):
     def __init__(self, parts, total, back):
         super().__init__()
         self.parts, self.total, self.back = parts, float(max(1, total)), back
+        self.mark = 0.0
         self.setFixedHeight(6)
 
     def paintEvent(self, _e):
@@ -16802,6 +16811,9 @@ class CtxBar(QWidget):
                 w = max(self.width() * n / self.total, 2.0)
                 p.fillRect(QRectF(x - w, 0, w, self.height()), QColor(col))
                 x -= w + 0.8
+        if self.mark:  # where the conversation gets compacted by itself
+            mx = self.width() * (1 - self.mark)
+            p.fillRect(QRectF(mx - 1, 0, 2, self.height()), QColor("#e8a33d"))
         p.end()
 
 
@@ -17171,7 +17183,10 @@ class InfoPanel(QDialog):
         h.addWidget(lab("مستخدم " + ("%d%%" % pct if pct >= 1 or not used else "أقل من 1%"), False, True), 1)
         h.addWidget(lab("⁦%s / %s⁩" % (short_tokens(used), short_tokens(CTX_LIMIT))))
         l.addLayout(h)
-        l.addWidget(CtxBar([(c_, n_) for _t, c_, n_ in parts], CTX_LIMIT, col["border"]))
+        bar = CtxBar([(c_, n_) for _t, c_, n_ in parts], CTX_LIMIT, col["border"])
+        bar.mark = COMPACT_AT / float(CTX_LIMIT)
+        bar.setToolTip("الخط الصغير مكان الضغط التلقائي: %s من %s" % (short_tokens(COMPACT_AT), short_tokens(CTX_LIMIT)))
+        l.addWidget(bar)
         g = QGridLayout()
         g.setHorizontalSpacing(12)
         g.setVerticalSpacing(5)
@@ -17186,7 +17201,9 @@ class InfoPanel(QDialog):
             g.addWidget(lab("%.1f%%" % (n_ * 100.0 / CTX_LIMIT), False), i, 3)
         l.addLayout(g)
         h2 = QHBoxLayout()
-        h2.addWidget(lab("ينضغط مع الرسالة الجاية" if waiting else "باقي %s على الضغط" % short_tokens(max(0, CTX_LIMIT - used))), 1)
+        left = lab("ينضغط مع الرسالة الجاية" if waiting else "ينضغط لحاله عند %s\nباقي %s" % (short_tokens(COMPACT_AT), short_tokens(max(0, COMPACT_AT - used))))
+        left.setWordWrap(True)
+        h2.addWidget(left, 1)
         b = QPushButton("إلغاء" if waiting else "اضغط المحادثة")
         b.setObjectName("infobtn")
         b.setEnabled(bool(can or waiting))
@@ -22767,8 +22784,8 @@ class App(QMainWindow):
             return
         pct = min(100.0, n * 100.0 / CTX_LIMIT)
         self.ctx_label.setText("المحادثة %s" % (("%d%%" % pct) if pct >= 1 else "أقل من 1%"))
-        self.ctx_label.setToolTip("حجم المحادثة: %s توكن من %s.\nإذا وصلت الحد يضغط خبيلان الكلام القديم في ملخص ويكمل، ورسائلك تبقى كاملة عندك.%s" % (
-            format(n, ","), format(CTX_LIMIT, ","), ("\nانضغطت %d مرة." % len(c["compacts"])) if c.get("compacts") else ""))
+        self.ctx_label.setToolTip("حجم المحادثة: %s توكن من %s.\nإذا وصلت %s يضغط خبيلان الكلام القديم في ملخص ويكمل، ورسائلك تبقى كاملة عندك.%s" % (
+            format(n, ","), format(CTX_LIMIT, ","), format(COMPACT_AT, ","), ("\nانضغطت %d مرة." % len(c["compacts"])) if c.get("compacts") else ""))
         self.ctx_label.setVisible(True)
 
     def _insert_compact_mark(self, i, cp):
@@ -23968,7 +23985,7 @@ class App(QMainWindow):
                 # an estimate made before DeepSeek ever counted this chat may be too high; DeepSeek says so itself when it is not
                 if run.chat.pop("compact_now", None) and self.compact_context(key, payload, messages, run, size):  # «اضغط المحادثة» in the side panel
                     continue
-                if size >= max(CTX_LIMIT if exact or run.chat.get("ctx_ratio") else CTX_LIMIT * 1.15, run.ctx_floor * 1.15):
+                if compact_due(size, exact, bool(run.chat.get("ctx_ratio")), run.ctx_floor):
                     if self.compact_context(key, payload, messages, run, size):
                         continue
                 payload["messages"] = self.api_clean(messages)
