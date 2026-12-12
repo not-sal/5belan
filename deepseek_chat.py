@@ -1168,6 +1168,9 @@ def strip_for_save(msg):
         out["skill_offer"] = msg["skill_offer"]
     if msg.get("resume_digest"):
         out["resume_digest"] = str(msg["resume_digest"])[:9000]
+    for k_ in ("dl", "up", "via", "notes", "cut"):  # written by the 5belan server (web version); kept so a sync does not drop them
+        if msg.get(k_):
+            out[k_] = msg[k_]
     if msg.get("activity"):
         # keep the file small: only the last steps, each shortened (full logs were making chats.json huge)
         out["activity"] = [dict(s, text=str(s.get("text", ""))[:3000], **({"diff": str(s["diff"])[:6000]} if s.get("diff") else {}))
@@ -7967,7 +7970,7 @@ def rtl_direction_option():
     return opt
 
 
-APP_VERSION = "2.49.1"
+APP_VERSION = "2.50.0"
 DEFAULT_UPDATE_URL = "https://raw.githubusercontent.com/not-sal/5belan/main/update.json"  # set once, e.g. https://raw.githubusercontent.com/OWNER/REPO/main/update.json
 UPDATE_ALLOWED_EXT = {".py", ".png", ".ico", ".txt", ".json", ".md"}
 UPDATE_SOURCE_FILE = os.path.join(BASE_DIR, "update_source.txt")
@@ -14075,6 +14078,233 @@ class TgBridge(QObject):
         return True
 
 
+# ---------------------------------------------------------------- 5belan server (web version): sync chats and memory
+SRV_SYNC_EVERY = 60  # seconds between syncs while the server is linked
+CHAT_ID_OK = re.compile(r"^[A-Za-z0-9_\-]{1,80}$")  # the server stores a chat under its id
+
+
+def srv_call(url, token, method, path, body=None, timeout=60):
+    """One request to the 5belan server's sync API. Returns (status, json)."""
+    data = None
+    headers = {"Authorization": "Bearer " + token, "User-Agent": "5belan/" + APP_VERSION}
+    if body is not None:
+        data = json.dumps(body, ensure_ascii=False).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+    req = urllib.request.Request(url.rstrip("/") + path, data=data, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return r.status, json.loads(r.read() or b"{}")
+    except urllib.error.HTTPError as e:
+        try:
+            return e.code, json.loads(e.read() or b"{}")
+        except Exception:
+            return e.code, {}
+
+
+def srv_url_problem(url):
+    u = (url or "").strip()
+    if not u:
+        return "اكتب رابط السيرفر."
+    if not re.match(r"^https://[^\s/]+", u) and not re.match(r"^http://(localhost|127\.0\.0\.1)(:\d+)?(/|$)", u):
+        return "الرابط لازم يبدأ بـ https://"
+    return ""
+
+
+def srv_memory_merge(a, b):
+    """Both sides' notes, each line once, in order."""
+    out, seen = [], set()
+    for line in (a or "").splitlines() + (b or "").splitlines():
+        k = line.strip().lower()
+        if k and k not in seen:
+            seen.add(k)
+            out.append(line.rstrip())
+    return "\n".join(out)
+
+
+def srv_sync_job(url, token, local, known, mem_text, mem_hash):
+    """Runs in a thread. `local` = [{id, rev, changed, chat or None}] (chats busy answering are left out by the caller).
+    Returns a list of actions for the main thread and the new sync state. Never touches the app's objects."""
+    out = {"replace": [], "add": [], "drop": [], "marks": {}, "known": set(known), "mem": None, "mem_hash": mem_hash, "err": "", "n_up": 0, "n_down": 0}
+    st, state = srv_call(url, token, "GET", "/api/sync/state")
+    if st == 401:
+        out["err"] = "رمز الجهاز انلغى أو غلط. سوّ رمز جديد من إعدادات الموقع."
+        return out
+    if st != 200:
+        out["err"] = "السيرفر رد بخطأ %s." % st
+        return out
+    srv = {c["id"]: int(c.get("rev") or 0) for c in state.get("chats") or []}
+    gone = state.get("deleted") or {}
+    busy = set(state.get("busy") or [])
+    here = {x["id"] for x in local}
+    for x in local:
+        cid = x["id"]
+        if cid in gone and cid not in srv:
+            if not x["changed"]:
+                out["drop"].append(cid)  # deleted on the web or another device
+            out["known"].discard(cid)
+            continue
+        if cid in busy:
+            continue
+        if x["changed"]:
+            body = dict(x["chat"], _base_rev=x["rev"])
+            st, d = srv_call(url, token, "PUT", "/api/sync/chats/" + urllib.parse.quote(cid), body, timeout=180)
+            if st != 200:
+                continue
+            res = d.get("result")
+            if res == "saved":
+                out["marks"][cid] = int(d.get("rev") or 0)
+                out["known"].add(cid)
+                out["n_up"] += 1
+            elif res in ("server_newer", "conflict") and isinstance(d.get("chat"), dict):
+                out["replace"].append(d["chat"])
+                out["known"].add(cid)
+            elif res == "deleted":
+                out["known"].discard(cid)
+        elif srv.get(cid, 0) > x["rev"]:
+            st, d = srv_call(url, token, "GET", "/api/sync/chats/" + urllib.parse.quote(cid), timeout=180)
+            if st == 200 and isinstance(d, dict) and d.get("id") == cid:
+                out["replace"].append(d)
+                out["n_down"] += 1
+    for cid, rev in srv.items():
+        if cid in here or cid in busy:
+            continue
+        if cid in known:  # deleted here since the last sync: delete it there too
+            st, d = srv_call(url, token, "DELETE", "/api/sync/chats/" + urllib.parse.quote(cid))
+            if st == 200:
+                out["known"].discard(cid)
+            continue
+        st, d = srv_call(url, token, "GET", "/api/sync/chats/" + urllib.parse.quote(cid), timeout=180)
+        if st == 200 and isinstance(d, dict) and d.get("id") == cid:
+            out["add"].append(d)
+            out["known"].add(cid)
+            out["n_down"] += 1
+    # memory: both sides' notes are kept
+    sm = state.get("memory") or {}
+    local_hash = hashlib.sha256((mem_text or "").encode("utf-8")).hexdigest()
+    if local_hash != mem_hash:  # changed here
+        st, d = srv_call(url, token, "PUT", "/api/sync/memory", {"text": mem_text, "base_hash": mem_hash or sm.get("hash", "")})
+        if st == 200 and d.get("result") == "server_newer":
+            merged = srv_memory_merge(d.get("text", ""), mem_text)
+            st, d = srv_call(url, token, "PUT", "/api/sync/memory", {"text": merged})
+            out["mem"] = merged
+        if st == 200:
+            out["mem_hash"] = d.get("hash") or ""
+    elif sm.get("hash") and sm.get("hash") != mem_hash:  # changed there
+        st, d = srv_call(url, token, "GET", "/api/sync/memory")
+        if st == 200:
+            out["mem"] = d.get("text", "")
+            out["mem_hash"] = d.get("hash") or ""
+    return out
+
+
+class ServerDialog(QDialog):
+    """«سيرفر خبيلان»: link this computer to the 5belan web version, so its chats show on the web and the web's come here."""
+
+    def __init__(self, app):
+        super().__init__(app)
+        self.app = app
+        self.setWindowTitle("سيرفر خبيلان")
+        self.resize(480, 520)
+        lay = QVBoxLayout(self)
+        lay.setSpacing(8)
+
+        def label(text, bold=False):
+            w = QLabel(text)
+            w.setWordWrap(True)
+            if bold:
+                f = w.font()
+                f.setBold(True)
+                w.setFont(f)
+            lay.addWidget(w)
+            return w
+
+        label("اربط جهازك بنسخة الويب من خبيلان. محادثاتك وذاكرتك تتزامن كل دقيقة، فتكمّل من الجوال أو أي متصفح وجهازك طافي، "
+              "واللي تكتبه في الويب يرجع هنا.")
+        label("من الموقع: الإعدادات ← «ربط جهازك» ← سوّ رمز، وانسخ الرابط والرمز هنا.")
+        self.url = QLineEdit()
+        self.url.setPlaceholderText("https://5belan.example.com")
+        self.url.setLayoutDirection(Qt.LeftToRight)
+        lay.addWidget(self.url)
+        self.token = QLineEdit()
+        self.token.setPlaceholderText("رمز الجهاز (يبدأ بـ bd_)")
+        self.token.setEchoMode(QLineEdit.Password)
+        self.token.setLayoutDirection(Qt.LeftToRight)
+        lay.addWidget(self.token)
+        row = QHBoxLayout()
+        self.link_btn = QPushButton("اربط")
+        self.link_btn.setObjectName("primary")
+        self.link_btn.clicked.connect(self.link)
+        self.sync_btn = QPushButton("زامن الحين")
+        self.sync_btn.clicked.connect(lambda: self.app.srv_sync(force=True))
+        self.off_btn = QPushButton("افصل")
+        self.off_btn.clicked.connect(self.unlink)
+        for b in (self.link_btn, self.sync_btn, self.off_btn):
+            row.addWidget(b)
+        lay.addLayout(row)
+        self.status = label("")
+        label("ما يتزامن: غرف النقاش، والصور والملفات المرفقة نفسها (نصها اللي قرأه خبيلان يتزامن). "
+              "والرمز مثل كلمة المرور: لا تلصقه في المحادثة. إذا ضاع جهازك، ألغِ ربطه من الموقع.").setObjectName("muted")
+        lay.addStretch(1)
+        self.timer = QTimer(self)
+        self.timer.timeout.connect(self.refresh)
+        self.timer.start(1000)
+        self.refresh()
+
+    def refresh(self):
+        c = self.app.cfg.get("srv") or {}
+        on = bool(c.get("url") and c.get("token"))
+        if on and not self.url.hasFocus():
+            self.url.setText(c["url"])
+        self.token.setVisible(not on)
+        self.url.setReadOnly(on)
+        self.link_btn.setVisible(not on)
+        self.sync_btn.setVisible(on)
+        self.off_btn.setVisible(on)
+        if not on:
+            if not self.status.text().startswith("⚠"):
+                self.status.setText("مو مربوط.")
+            return
+        t = c.get("last") or 0
+        when = ("آخر مزامنة: " + time.strftime("%H:%M:%S", time.localtime(t))) if t else "ما تزامن للحين"
+        busy = " (يزامن الحين…)" if self.app._srv_thread is not None else ""
+        err = ("\n⚠ " + c["error"]) if c.get("error") else ""
+        self.status.setText("مربوط بـ %s\n%s%s%s" % (c["url"], when, busy, err))
+
+    def link(self):
+        url, tok = self.url.text().strip().rstrip("/"), self.token.text().strip()
+        p = srv_url_problem(url)
+        if p or not tok:
+            self.status.setText("⚠ " + (p or "الصق رمز الجهاز."))
+            return
+        self.status.setText("يتأكد من السيرفر…")
+        self.link_btn.setEnabled(False)
+        QApplication.processEvents()
+        try:
+            st, d = srv_call(url, tok, "GET", "/api/sync/state", timeout=20)
+        except Exception as e:
+            st, d = 0, {"text": str(e)}
+        self.link_btn.setEnabled(True)
+        if st != 200:
+            self.status.setText("⚠ " + ("الرمز غلط أو انلغى." if st == 401 else "ما قدرت أوصل للسيرفر (%s)." % (st or d.get("text", "")[:120])))
+            return
+        self.app.cfg["srv"] = {"url": url, "token": tok, "known": [], "mem_hash": "", "last": 0, "error": ""}
+        self.app.save_cfg()
+        self.token.clear()
+        self.app.srv_sync(force=True)
+        self.refresh()
+
+    def unlink(self):
+        if QMessageBox.question(self, "افصل", "تفصل جهازك عن سيرفر خبيلان؟ محادثاتك تبقى هنا وفي الموقع، بس ما تتزامن بعدها.") != QMessageBox.Yes:
+            return
+        self.app.cfg.pop("srv", None)
+        for c in self.app.chats:
+            c.pop("srv_rev", None)
+            c.pop("srv_upd", None)
+        self.app.save_cfg()
+        self.app.persist()
+        self.refresh()
+
+
 class McpDialog(QDialog):
     """«ربط الخدمات»: add a remote MCP server (Zid or any other), choose what it may change, switch it off or remove it."""
 
@@ -17543,6 +17773,7 @@ class App(QMainWindow):
             ("الربط والدعم",
              (("تليقرام", "اربط خبيلان ببوت تليقرام: إشعارات ومحادثة من جوالك", self.open_telegram),
               ("ربط الخدمات", "اربط متجرك في زد أو أي خدمة تدعم MCP عشان خبيلان يقرأ ويعدّل فيها", self.open_mcp),
+              ("سيرفر خبيلان", "زامن محادثاتك مع نسخة الويب، عشان تكمّل من الجوال وجهازك طافي", self.open_server),
               ("مشكلة", "تقرير جاهز للنسخ لو صار خطأ", self.open_problem),
               ("الجولة التعريفية", "جولة سريعة على كل ميزات خبيلان", lambda: self.start_tour()))))
         self.nav_menus = []
@@ -17913,6 +18144,12 @@ class App(QMainWindow):
         QTimer.singleShot(7000, lambda: self.ds_sync(manual=False))
         QTimer.singleShot(1500, self.maybe_tour)
         QTimer.singleShot(2500, self.mcp_startup)
+        self._srv_thread = None
+        self._srv_result = None
+        self.srv_timer = QTimer(self)
+        self.srv_timer.timeout.connect(self.srv_tick)
+        self.srv_timer.start(1000)
+        self._srv_next = time.time() + 8
         if self.cfg.get("info_open"):
             QTimer.singleShot(300, lambda: self.info_btn.setChecked(True))
         self.ds_timer = QTimer(self)
@@ -19394,6 +19631,8 @@ class App(QMainWindow):
                     "compacts": (c.get("compacts") or [])[-20:],
                     "extra_roots": (c.get("extra_roots") or [])[-10:],
                     "apk_chat": bool(c.get("apk_chat")),
+                    "srv_rev": int(c.get("srv_rev") or 0),
+                    "srv_upd": c.get("srv_upd") or 0,
                     "msgs": [strip_for_save(m) for m in c["msgs"]],
                 }
             )
@@ -21377,6 +21616,101 @@ class App(QMainWindow):
     # ---------- Telegram ----------
     def open_mcp(self):
         self.open_dock("mcp", "ربط الخدمات", lambda: McpDialog(self), None, 440)
+
+    def open_server(self):
+        self.open_dock("server", "سيرفر خبيلان", lambda: ServerDialog(self), None, 440)
+
+    def srv_tick(self):
+        """Every second: apply a finished sync, or start the next one when it is due."""
+        if self._srv_result is not None:
+            res, self._srv_result = self._srv_result, None
+            self._srv_thread = None
+            self.srv_apply(res)
+        c = self.cfg.get("srv") or {}
+        if not (c.get("url") and c.get("token")) or self._srv_thread is not None or time.time() < self._srv_next:
+            return
+        self.srv_sync()
+
+    def srv_sync(self, force=False):
+        c = self.cfg.get("srv") or {}
+        if not (c.get("url") and c.get("token")) or self._srv_thread is not None:
+            return
+        self._srv_next = time.time() + SRV_SYNC_EVERY
+        local = []
+        for ch in self.chats:
+            if ch.get("room") or ch["id"] in self.runs or not CHAT_ID_OK.match(str(ch.get("id") or "")):
+                continue  # rooms stay on this computer; a chat that is answering waits for the next round
+            changed = (ch.get("updated") or 0) != (ch.get("srv_upd") or 0) or not ch.get("srv_rev")
+            item = {"id": ch["id"], "rev": int(ch.get("srv_rev") or 0), "changed": changed, "chat": None}
+            if changed:
+                item["upd"] = ch.get("updated") or 0
+                item["chat"] = {k: v for k, v in ch.items() if k not in ("srv_rev", "srv_upd") and not k.startswith("_")}
+                item["chat"]["msgs"] = [strip_for_save(m) for m in ch.get("msgs") or []]
+            local.append(item)
+        known, mem, mh = list(c.get("known") or []), load_memory(), c.get("mem_hash") or ""
+        url, tok = c["url"], c["token"]
+
+        def run():
+            try:
+                res = srv_sync_job(url, tok, local, known, mem, mh)
+            except Exception as e:
+                res = {"err": "ما قدرت أوصل للسيرفر: %s" % (str(e)[:120]), "replace": [], "add": [], "drop": [], "marks": {}, "known": set(known),
+                       "mem": None, "mem_hash": mh}
+            res["sent"] = {x["id"]: x.get("upd") for x in local if x["changed"]}
+            self._srv_result = res
+
+        self._srv_thread = threading.Thread(target=run, daemon=True)
+        self._srv_thread.start()
+
+    def srv_apply(self, res):
+        c = self.cfg.get("srv")
+        if not c:
+            return
+        by_id = {ch["id"]: ch for ch in self.chats}
+        redraw = False
+        for cid, rev in res.get("marks", {}).items():
+            ch = by_id.get(cid)
+            if ch is not None and cid not in self.runs:
+                ch["srv_rev"] = rev
+                if (ch.get("updated") or 0) == res.get("sent", {}).get(cid):
+                    ch["srv_upd"] = ch.get("updated") or 0  # not touched while it was being sent
+        for d in res.get("replace", []) + res.get("add", []):
+            cid = d.get("id")
+            if not cid or cid in self.runs:
+                continue
+            d = dict(d)
+            rev = int(d.pop("_rev", 0) or 0)
+            d.pop("_srv_updated", None)
+            d.setdefault("title", "")
+            d.setdefault("updated", time.time())
+            d.setdefault("msgs", [])
+            d["srv_rev"], d["srv_upd"] = rev, d["updated"]
+            ch = by_id.get(cid)
+            if ch is not None:
+                ch.clear()
+                ch.update(d)
+                if ch is self.current:
+                    redraw = True
+            else:
+                self.chats.append(d)
+                by_id[cid] = d
+        drop = [cid for cid in res.get("drop", []) if cid not in self.runs and (self.current or {}).get("id") != cid]
+        if drop:
+            self.chats = [ch for ch in self.chats if ch["id"] not in drop]
+        if res.get("mem") is not None:
+            save_memory(res["mem"])
+        c["mem_hash"] = res.get("mem_hash", c.get("mem_hash", ""))
+        c["known"] = sorted(res.get("known") or [])
+        c["error"] = res.get("err", "")
+        if not c["error"]:
+            c["last"] = time.time()
+        self.save_cfg()
+        if res.get("replace") or res.get("add") or drop or res.get("marks"):
+            self.chats.sort(key=lambda ch: -float(ch.get("updated") or 0))
+            self.persist()
+            self.refresh_list()
+            if redraw:
+                self.render_chat(keep_scroll=True)
 
     def mcp_startup(self):
         """Re-read the tool lists in the background so they follow what the service offers now."""
