@@ -13,6 +13,7 @@ import random
 import re
 import shutil
 import subprocess
+import struct
 import sys
 import tempfile
 import difflib
@@ -2455,6 +2456,11 @@ def tools_prompt(runner):
             "At most %d waiting follow-ups per chat." % FOLLOWUP_MAX_PENDING
         )
     parts.append(
+        "SEVERAL AT ONCE: when you need several things that do not depend on each other (files to read, searches, pages, lookups in a connected service), "
+        "ask for all of them in the SAME step: reads run at the same time, so it is much faster than one per step. "
+        "Calls that change something run one after another in the order you give them."
+    )
+    parts.append(
         "PROGRESS HEADINGS: before each batch of tool calls, write 1-3 SHORT lines in Arabic and then call the tools: "
         "'# <main topic>' only when you move to a new main topic, '## <sub topic>' for a part of it, and '### <sub-sub topic>' when a part has its own steps; "
         "the heading names the specific sub-task that the "
@@ -4759,7 +4765,8 @@ PC_TOOLS = [
         "function": {
             "name": "computer",
             "description": (
-                "Control the user's real computer with mouse and keyboard, and see its screen. Runs the actions in order and then gives you a fresh "
+                "Control the user's real computer with mouse and keyboard, and see its screen. It TAKES OVER their mouse, so for a job inside one program start with "
+                "`background_app` (also for the first look) and come here only when that does not work. Runs the actions in order and then gives you a fresh "
                 "screenshot, the open windows and the controls of the front window. Call it with actions=[] to just look. "
                 "ALL COORDINATES ARE 0-1000 on both axes (x: 0 = left edge, 1000 = right edge; y: 0 = top, 1000 = bottom) of the LAST full screenshot, "
                 "decimals allowed, never pixels. For a listed control prefer el (its number) over x,y."),
@@ -4800,11 +4807,55 @@ PC_TOOLS = [
     },
 ]
 
+PC_TOOLS.insert(0, {
+    "type": "function",
+    "function": {
+        "name": "background_app",
+        "description": (
+            "Work inside ONE window of the user's computer in the BACKGROUND: the window may stay behind others, the user's mouse and keyboard stay free. "
+            "Runs the actions in order, then gives you a picture of that window and its numbered controls. Call it with actions=[] to just look. "
+            "Positions are 0-1000 of the LAST picture of this window. Works through the program's own controls, so prefer el over x,y."),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "why": {"type": "string", "description": "What you are doing in this step, for the user to read: one short line in Arabic (Saudi), under 10 words."},
+                "window": {"type": "string", "description": "Part of the title of the open window (or its program file name). Leave empty when the first action is open, or with actions=[] to get the list of open windows."},
+                "actions": {
+                    "type": "array",
+                    "description": "Up to %d actions, one after another. The numbers (el) are those of the last list." % PC_MAX_ACTIONS,
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "do": {"type": "string", "enum": ["press", "text", "key", "scroll", "wait", "open", "ask"],
+                                   "description": (
+                                       "press: press a button, link, tab, menu or option, tick a box, or open a list (el, or x,y). text: REPLACE the content of the field el with text; on a list box it picks the option with that name. "
+                                       "key: one key sent to the window (enter, tab, esc, up, down, left, right, pageup, pagedown, home, end, delete, backspace); no shortcuts. "
+                                       "scroll: direction up or down, at el or the main area. wait: seconds. open: open a program, file, folder or URL (text) behind the user's windows; only as the first action. "
+                                       "ask: ask the user for permission (text in Arabic says exactly what you are about to do).")},
+                            "el": {"type": "integer", "description": "Number of a control from the last list."},
+                            "x": {"type": "number"}, "y": {"type": "number"},
+                            "count": {"type": "integer", "description": "press: 2 = double click."},
+                            "text": {"type": "string"},
+                            "direction": {"type": "string", "enum": ["up", "down"]},
+                            "seconds": {"type": "number"},
+                        },
+                        "required": ["do"],
+                    },
+                },
+            },
+            "required": ["why", "actions"],
+        },
+    },
+})
+
 PC_PROMPT = (
-    "COMPUTER CONTROL: the user switched on computer control, so with the tool `computer` you see their real screen and use their real mouse and keyboard "
-    "in any program, as a person would. Use it whenever the request needs a program, a window or a website they are signed in to, also when the "
+    "COMPUTER CONTROL: the user switched on computer control, so you can work in any program on it with the tools `background_app` and `computer` "
+    "as a person would. Use them whenever the request needs a program, a window or a website they are signed in to, also when the "
     "request came from Telegram while they are away: then do the job yourself and report the result.\n"
-    "- Files, commands, documents and web research are faster and safer with your other tools when those can do the job; use `computer` for the rest.\n"
+    "- Files, commands, documents and web research are faster and safer with your other tools when those can do the job; use these two for the rest.\n"
+    "- TWO WAYS: `background_app` works in one window behind the user's own without taking the mouse and keyboard: use it FIRST for a job inside one program "
+    "(looking, pressing, filling in, choosing, reading), also to find the window: `computer` interrupts the user from its first call on. Use `computer` when the picture or the values show that the background action did nothing, for dragging, shortcuts, drawing, "
+    "games, several monitors, or when the user wants to watch. After one background action without effect, switch to `computer`; do not keep trying.\n"
     "- Look first (actions=[]), act, then check on the new screenshot that it really happened before going on. Never claim something you did not see.\n"
     "- Prefer shortcuts and `el` numbers over guessing positions. If a click did nothing, look again and try another way instead of repeating it. "
     "To open a program use open; if that does not find it, press win, type its name, look, then Enter.\n"
@@ -4880,7 +4931,10 @@ class PcControl:
         class MONITORINFO(ctypes.Structure):
             _fields_ = [("cbSize", W.DWORD), ("rcMonitor", W.RECT), ("rcWork", W.RECT), ("dwFlags", W.DWORD)]
 
-        self.MI, self.KI, self.INPUT, self.MONITORINFO = MI, KI, INPUT, MONITORINFO
+        class GTI(ctypes.Structure):
+            _fields_ = [("cb", W.DWORD), ("flags", W.DWORD)] + [(n, W.HWND) for n in ("act", "focus", "cap", "menu", "move", "caret")] + [("rc", W.RECT)]
+
+        self.MI, self.KI, self.INPUT, self.MONITORINFO, self.GTI = MI, KI, INPUT, MONITORINFO, GTI
         self.WNDENUM = ctypes.WINFUNCTYPE(W.BOOL, W.HWND, W.LPARAM)
         self.MONENUM = ctypes.WINFUNCTYPE(W.BOOL, W.HMONITOR, W.HDC, ctypes.POINTER(W.RECT), W.LPARAM)
         u.SendInput.argtypes = [W.UINT, ctypes.POINTER(INPUT), ctypes.c_int]
@@ -4893,6 +4947,12 @@ class PcControl:
         u.GetWindowThreadProcessId.argtypes = [W.HWND, ctypes.POINTER(W.DWORD)]
         u.GetWindowRect.argtypes = [W.HWND, ctypes.POINTER(W.RECT)]
         u.GetWindowLongW.argtypes = [W.HWND, ctypes.c_int]
+        u.GetWindow.argtypes, u.GetWindow.restype = [W.HWND, W.UINT], W.HWND
+        u.GetGUIThreadInfo.argtypes = [W.DWORD, ctypes.c_void_p]
+        u.SetWindowPos.argtypes = [W.HWND, W.HWND, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, W.UINT]
+        u.ChildWindowFromPointEx.argtypes, u.ChildWindowFromPointEx.restype = [W.HWND, W.POINT, W.UINT], W.HWND
+        u.ScreenToClient.argtypes = [W.HWND, ctypes.POINTER(W.POINT)]
+        u.PostMessageW.argtypes = [W.HWND, W.UINT, ctypes.c_size_t, ctypes.c_ssize_t]
         u.MonitorFromWindow.argtypes, u.MonitorFromWindow.restype = [W.HWND, W.DWORD], W.HMONITOR
         u.GetMonitorInfoW.argtypes = [W.HMONITOR, ctypes.POINTER(MONITORINFO)]
         u.EnumWindows.argtypes = [self.WNDENUM, W.LPARAM]
@@ -4913,6 +4973,7 @@ class PcControl:
         self.rect = None        # the monitor of the last screenshot
         self.fixed = 0          # a monitor number the model asked for (0 = the one with the front window)
         self.els = []           # controls of the last list: (x, y, type, name) in pixels
+        self.bg = None          # the window worked on in the background: {"h", "name", "rect", "els": [(x, y, type, name, place in the thread's list)]}
         self.pos = None         # where we left the mouse
         self.typed = ""         # what was typed into a terminal since the last Enter
         self._uia_q, self._uia_bad, self._uia_fails = None, 0.0, 0
@@ -5073,8 +5134,126 @@ class PcControl:
                 c = ui.CreatePropertyCondition(30003, t)
                 cond = c if cond is None else ui.CreateOrCondition(cond, c)
             cond = ui.CreateAndCondition(cond, ui.CreatePropertyCondition(30022, False))
+            scrolls = ui.CreatePropertyCondition(30034, True)
+            keep = []  # the elements of the last list, so an action can use them directly
+
+            def pat(e, pid_, iface):
+                try:
+                    p = e.GetCurrentPattern(pid_)
+                    return p.QueryInterface(iface) if p else None
+                except Exception:
+                    return None
+
+            def press(e):
+                """Use the control the way the program offers it, without the mouse. False when it offers nothing."""
+                typ = int(e.CurrentControlType)
+                inv = lambda: [p.Invoke() for p in [pat(e, 10000, UA.IUIAutomationInvokePattern)] if p]
+                sel = lambda: [p.Select() for p in [pat(e, 10010, UA.IUIAutomationSelectionItemPattern)] if p]
+                tog = lambda: [p.Toggle() for p in [pat(e, 10015, UA.IUIAutomationTogglePattern)] if p]
+                exp = lambda: [(p.Collapse() if p.CurrentExpandCollapseState == 1 else p.Expand()) for p in [pat(e, 10005, UA.IUIAutomationExpandCollapsePattern)] if p]
+                leg = lambda: [p.DoDefaultAction() for p in [pat(e, 10018, UA.IUIAutomationLegacyIAccessiblePattern)] if p and p.CurrentDefaultAction]
+                order = {50002: (tog, inv, leg), 50003: (exp, leg), 50007: (sel, inv, leg), 50013: (sel, leg), 50019: (sel, inv, leg), 50024: (sel, exp, leg),
+                         50029: (sel, inv, leg), 50011: (exp, inv, leg)}.get(typ, (inv, tog, exp, sel, leg))
+                return any(f() for f in order)
+
+            def value(e):
+                p = pat(e, 10002, UA.IUIAutomationValuePattern)
+                return " ".join(str(p.CurrentValue or "").split()) if p else ""
+
+            def choose(e, text, h):
+                """Pick an option of a drop-down list by its name. None when there is no such option."""
+                want, opened = " ".join(text.split()).casefold(), None
+                opts = ui.CreateOrCondition(ui.CreatePropertyCondition(30003, 50007), ui.CreatePropertyCondition(30003, 50011))
+                for step in range(6):
+                    hit = None
+                    for root in [e] + ([ui.ElementFromHandle(w) for w in self.popups(h)] if opened else []):
+                        arr = root.FindAll(4, opts)
+                        items = [arr.GetElement(i) for i in range(min(arr.Length, 500))]
+                        names = [" ".join(str(x.CurrentName or "").split()).casefold() for x in items]
+                        at = names.index(want) if want in names else next((i for i, n in enumerate(names) if want and want in n), None)
+                        if at is not None:
+                            hit = items[at]
+                            break
+                    if hit is not None:
+                        for pid_, iface, go in ((10010, UA.IUIAutomationSelectionItemPattern, "Select"), (10000, UA.IUIAutomationInvokePattern, "Invoke"),
+                                                (10018, UA.IUIAutomationLegacyIAccessiblePattern, "DoDefaultAction")):
+                            p = pat(hit, pid_, iface)
+                            if p:
+                                try:
+                                    getattr(p, go)()
+                                except Exception:
+                                    continue
+                                time.sleep(0.15)
+                                if want in value(e).casefold():
+                                    break
+                        if opened and opened.CurrentExpandCollapseState == 1:
+                            opened.Collapse()
+                        return want in value(e).casefold() or "unsure"
+                    if opened is None:
+                        opened = pat(e, 10005, UA.IUIAutomationExpandCollapsePattern)
+                        if not opened:
+                            return None
+                        opened.Expand()
+                    time.sleep(0.2)
+                opened.Collapse()
+                return None
+
+            def options(e, h):
+                """The names in a drop-down list, read by opening and closing it."""
+                p = pat(e, 10005, UA.IUIAutomationExpandCollapsePattern)
+                if not p:
+                    return []
+                cnd, names = ui.CreatePropertyCondition(30003, 50007), []
+                p.Expand()
+                try:
+                    for _ in range(4):
+                        time.sleep(0.2)
+                        for root in [e] + [ui.ElementFromHandle(w) for w in self.popups(h)]:
+                            arr = root.FindAll(4, cnd)
+                            names = [n for n in (" ".join(str(arr.GetElement(i).CurrentName or "").split()) for i in range(min(arr.Length, 200))) if n]
+                            if names:
+                                return names
+                finally:
+                    p.Collapse()
+                return names
+
+            def set_text(e, text, h):
+                if int(e.CurrentControlType) == 50003:
+                    r = choose(e, text, h)
+                    if r is not None:
+                        return r
+                p = pat(e, 10002, UA.IUIAutomationValuePattern)
+                if p and not p.CurrentIsReadOnly:
+                    p.SetValue(text)
+                    return int(e.CurrentControlType) != 50003 or " ".join(text.split()).casefold() in value(e).casefold()
+                p = pat(e, 10003, UA.IUIAutomationRangeValuePattern)
+                if p and not p.CurrentIsReadOnly:
+                    p.SetValue(float(text))
+                    return True
+                return False
+
+            def scroll(e, h, down):
+                walk, p = ui.ControlViewWalker, None
+                while e and p is None:
+                    p = pat(e, 10004, UA.IUIAutomationScrollPattern)
+                    if p is not None and not p.CurrentVerticallyScrollable:
+                        p = None
+                    if p is None:
+                        e = walk.GetParentElement(e)
+                if p is None:
+                    arr, best = ui.ElementFromHandle(h).FindAll(4, scrolls), 0
+                    for i in range(min(arr.Length, 60)):
+                        q_ = pat(arr.GetElement(i), 10004, UA.IUIAutomationScrollPattern)
+                        r = arr.GetElement(i).CurrentBoundingRectangle
+                        size = (r.right - r.left) * (r.bottom - r.top)
+                        if q_ and q_.CurrentVerticallyScrollable and size > best:
+                            p, best = q_, size
+                if p is None:
+                    return False
+                p.Scroll(2, 3 if down else 0)
+                return True
             cr = ui.CreateCacheRequest()
-            for p in (30005, 30003, 30001, 30010, 30019, 30045):
+            for p in (30005, 30003, 30001, 30010, 30019, 30045, 30086):
                 cr.AddProperty(p)
         except Exception as e:
             ui = None
@@ -5090,12 +5269,20 @@ class PcControl:
                 elif kind == "focus":
                     el = ui.GetFocusedElement()
                     box["r"] = {"type": int(el.CurrentControlType), "name": str(el.CurrentName or ""), "password": bool(el.CurrentIsPassword)}
+                elif kind == "act":
+                    op, i, val, h = arg
+                    e = keep[i] if i is not None else None
+                    if op != "scroll" and not e.CurrentIsEnabled:
+                        box["r"] = "disabled"
+                    else:
+                        box["r"] = options(e, h) if op == "options" else press(e) if op == "press" else set_text(e, val, h) if op == "text" else scroll(e, h, val)
                 else:
-                    root = ui.ElementFromHandle(arg)
-                    arr = root.FindAllBuildCache(4, cond, cr)
-                    out = []
-                    for i in range(min(arr.Length, 700)):
-                        e = arr.GetElement(i)
+                    els, out = [], []
+                    for h in arg if isinstance(arg, (list, tuple)) else [arg]:
+                        arr = ui.ElementFromHandle(h).FindAllBuildCache(4, cond, cr)
+                        els += [arr.GetElement(i) for i in range(min(arr.Length, 700))]
+                    keep = []
+                    for e in els:
                         r = e.CachedBoundingRectangle
                         if r.right - r.left < 3 or r.bottom - r.top < 3:
                             continue
@@ -5104,8 +5291,11 @@ class PcControl:
                         if t in ("text field", "list box", "number field") and not e.CachedIsPassword:
                             v = e.GetCachedPropertyValue(30045)
                             val = v if isinstance(v, str) else ""
+                        elif t == "checkbox":
+                            val = "ticked" if e.GetCachedPropertyValue(30086) == 1 else "not ticked"
                         out.append(((r.left + r.right) // 2, (r.top + r.bottom) // 2, "password field" if e.CachedIsPassword else t,
                                     " ".join(str(e.CachedName or "").split()), " ".join(val.split()), bool(e.CachedIsEnabled)))
+                        keep.append(e)
                     box["r"] = out
             except Exception as e:
                 box["e"] = e
@@ -5123,10 +5313,146 @@ class PcControl:
         if not ev.wait(timeout):
             self._uia_q.put(None)  # that thread hangs inside a program that does not answer: leave it and start a new one next time
             self._uia_q = None
+            if kind == "act":
+                return "busy"  # normal when the action opened a question that now waits for an answer
             self._uia_fails += 1
             self._uia_bad = time.time() + min(120, 10 * self._uia_fails)
             return None
+        if kind == "act" and "e" in box:
+            raise ToolError("the program did not accept it (%s)" % str(box["e"])[:160])
         return box.get("r")
+
+    # ----- one window in the background (no mouse, no keyboard, nothing comes to the front)
+    def popups(self, h):
+        """Lists, menus and questions that belong to the window h, top one last."""
+        out, me = [], self.pid(h)
+
+        def cb(w, _l):
+            try:
+                if w != h and self.u.IsWindowVisible(w) and not self.u.IsIconic(w) and self.pid(w) == me and (
+                        self.u.GetWindow(w, 4) == h or self.cls(w) == "#32768" or (self.u.GetWindowLongW(w, -16) & 0x80C00000) == 0x80000000):
+                    l, t, r, b = self.wrect(w)
+                    l0, t0, r0, b0 = self.wrect(h)
+                    if l > r0 + 60 or r < l0 - 60 or t > b0 + 60 or b < t0 - 60:
+                        return True  # a frameless window somewhere else: not a list of this one
+                    cloaked = self.W.DWORD()
+                    self.dwm.DwmGetWindowAttribute(w, 14, self.ct.byref(cloaked), 4)
+                    if r - l > 12 and b - t > 12 and not cloaked.value:
+                        out.append(w)
+            except Exception:
+                pass
+            return True
+        self.u.EnumWindows(self.WNDENUM(cb), 0)
+        return out[:4][::-1]
+
+    def wrect(self, h):
+        r = self.W.RECT()
+        self.u.GetWindowRect(h, self.ct.byref(r))
+        return r.left, r.top, r.right, r.bottom
+
+    def window_image(self, h):
+        """The window drawn by itself, also when others cover it. None when it cannot be drawn."""
+        from PIL import Image
+        l, t, r, b = self.wrect(h)
+        w, hh = r - l, b - t
+        if w < 1 or hh < 1 or w * hh > 60000000:
+            return None
+        V, c_int = self.ct.c_void_p, self.ct.c_int
+        g, u = self.ct.WinDLL("gdi32"), self.ct.WinDLL("user32")
+        for fn, args, res in ((g.CreateCompatibleDC, [V], V), (g.CreateCompatibleBitmap, [V, c_int, c_int], V), (g.SelectObject, [V, V], V), (g.DeleteObject, [V], c_int),
+                              (g.DeleteDC, [V], c_int), (g.GetDIBits, [V, V, self.W.UINT, self.W.UINT, V, V, self.W.UINT], c_int), (u.GetDC, [V], V),
+                              (u.ReleaseDC, [V, V], c_int), (u.PrintWindow, [V, V, self.W.UINT], c_int)):
+            fn.argtypes, fn.restype = args, res
+        dc = u.GetDC(None)
+        mem = g.CreateCompatibleDC(dc)
+        bmp = g.CreateCompatibleBitmap(dc, w, hh)
+        try:
+            if not bmp:
+                return None
+            old = g.SelectObject(mem, bmp)
+            ok = u.PrintWindow(h, mem, 2)
+            g.SelectObject(mem, old)
+            info = self.ct.create_string_buffer(struct.pack("<IiiHHIIiiII", 40, w, -hh, 1, 32, 0, 0, 0, 0, 0, 0) + b"\0" * 16)
+            buf = self.ct.create_string_buffer(w * hh * 4)
+            if not ok or not g.GetDIBits(mem, bmp, 0, hh, buf, info, 0):
+                return None
+            return Image.frombuffer("RGB", (w, hh), buf.raw, "raw", "BGRX", 0, 1)
+        finally:
+            if bmp:
+                g.DeleteObject(bmp)
+            g.DeleteDC(mem)
+            u.ReleaseDC(None, dc)
+
+    def window_shot(self, h, pops):
+        """(picture of the window with its lists and questions on top, its place on the desktop)"""
+        from PIL import Image
+        rs = [self.wrect(x) for x in [h] + pops]
+        box = (min(r[0] for r in rs), min(r[1] for r in rs), max(r[2] for r in rs), max(r[3] for r in rs))
+        if (box[2] - box[0]) * (box[3] - box[1]) > 60000000:
+            raise ToolError("the window is too large for a picture")
+        out = Image.new("RGB", (max(1, box[2] - box[0]), max(1, box[3] - box[1])), (90, 90, 90))
+        for x, r in zip([h] + pops, rs):
+            im = self.window_image(x)
+            if im is not None:
+                out.paste(im, (r[0] - box[0], r[1] - box[1]))
+        return out, box
+
+    def child_at(self, h, x, y):
+        """The innermost child window at a place on the desktop, and the place inside it."""
+        for _ in range(12):
+            p = self.W.POINT(int(x), int(y))
+            self.u.ScreenToClient(h, self.ct.byref(p))
+            c = self.u.ChildWindowFromPointEx(h, p, 1 | 4)
+            if not c or c == h:
+                break
+            h = c
+        p = self.W.POINT(int(x), int(y))
+        self.u.ScreenToClient(h, self.ct.byref(p))
+        return h, p.x, p.y
+
+    def post(self, h, msg, w, l):
+        if not self.u.PostMessageW(h, msg, w, l):
+            raise ToolError("Windows did not let the window have this input")
+
+    def post_click(self, h, x, y, count=1):
+        c, cx, cy = self.child_at(h, x, y)
+        l = ((cy & 0xFFFF) << 16) | (cx & 0xFFFF)
+        self.post(c, 0x0200, 0, l)
+        for i in range(2 if int(count or 1) >= 2 else 1):
+            self.post(c, 0x0203 if i else 0x0201, 1, l)
+            time.sleep(0.04)
+            self.post(c, 0x0202, 0, l)
+            time.sleep(0.04)
+
+    def key_target(self, h):
+        """The child that has the window's own keyboard focus."""
+        g = self.GTI()
+        g.cb = self.ct.sizeof(g)
+        tid = self.u.GetWindowThreadProcessId(h, None)
+        if self.u.GetGUIThreadInfo(tid, self.ct.byref(g)) and g.focus and (self.u.GetAncestor(g.focus, 2) or g.focus) == h:
+            return g.focus
+        return h
+
+    def post_key(self, h, vk):
+        c = self.key_target(h)
+        scan = (self.u.MapVirtualKeyW(vk, 0) << 16) | ((1 << 24) if vk in PC_EXTENDED else 0)
+        self.post(c, 0x0100, vk, 1 | scan)
+        self.post(c, 0x0101, vk, 0xC0000001 | scan)
+
+    def open_behind(self, target):
+        """Open something without bringing it to the front; returns its window or None."""
+        before = {w[0] for w in self.windows()}
+        if not self.open(target, 4):
+            raise ToolError("Windows could not open «%s»" % target[:200])
+        end = time.time() + 10
+        while time.time() < end:
+            time.sleep(0.25)
+            if any(w[0] not in before for w in self.windows()):
+                time.sleep(0.8)  # a start-up picture may come first: take what is there after it
+                new = [w[0] for w in self.windows() if w[0] not in before]
+                if new:
+                    return new[0]
+        return None
 
     # ----- mouse and keyboard
     def send(self, items):
@@ -5244,11 +5570,11 @@ class PcControl:
                 return True
         return False
 
-    def open(self, target):
+    def open(self, target, show=1):
         sh = self.ct.WinDLL("shell32")
         sh.ShellExecuteW.restype = self.ct.c_void_p
         sh.ShellExecuteW.argtypes = [self.W.HWND] + [self.W.LPCWSTR] * 4 + [self.ct.c_int]
-        rc = sh.ShellExecuteW(None, "open", target, None, None, 1) or 0
+        rc = sh.ShellExecuteW(None, "open", target, None, None, show) or 0
         return int(rc) > 32
 
     def keep_awake(self, on):
@@ -5280,7 +5606,7 @@ def drop_old_shots(messages):
         return False
     for i in idx[:-PC_KEEP_SHOTS[1]]:
         t = "\n".join(b.get("text", "") for b in messages[i]["content"] if b.get("type") == "text")
-        messages[i]["content"] = t.split("\nControls of the front window", 1)[0][:1200] + "\n[older screenshot removed]"
+        messages[i]["content"] = re.split(r"\nControls of the (?:front )?window", t, maxsplit=1)[0][:1200] + "\n[older screenshot removed]"
     return True
 
 
@@ -5314,6 +5640,7 @@ class PcTool:
             return v + ((" على «%s»" % tg_one(nm, 40)) if nm else "")
         return {"move": "يحرّك الماوس", "drag": "يسحب بالماوس", "scroll": "ينزل بالصفحة" if a.get("direction", "down") == "down" else "يطلع بالصفحة" if a.get("direction") == "up" else "يحرّك الصفحة",
                 "type": "يكتب: %s" % tg_one(t, 60), "key": "يضغط %s" % t, "wait": "ينتظر", "open": "يفتح %s" % tg_one(t, 60), "window": "ينتقل لنافذة %s" % tg_one(t, 40),
+                "press": "يضغط", "text": "يكتب: %s" % tg_one(t, 60),
                 "zoom": "يقرّب على جزء من الشاشة", "screen": "يشوف شاشة ثانية", "ask": "يستأذنك: %s" % tg_one(t, 80)}.get(d, str(d))
 
     def _pc_point(self, pc, a, kx="x", ky="y"):
@@ -5508,6 +5835,7 @@ class PcTool:
         if not self.pc_used:
             self.pc_used = True
             pc.fixed, pc.pos, pc.els, pc.typed = 0, None, [], ""
+        pc.bg = None  # the numbers of the background window are out of date from here on
         if pc.locked():
             raise ToolError("the computer is LOCKED (or a Windows security prompt is showing), so nothing can be seen or clicked. Stop here and tell the user to "
                             "unlock it (or answer the prompt) and then write «كمّل».")
@@ -5598,6 +5926,218 @@ class PcTool:
         self._pc_tell("idle", "يفكر بالخطوة الجاية")
         return "\n".join(L)
 
+    # ----- the `background_app` tool
+    @staticmethod
+    def _bg_open_list(pc):
+        return " | ".join("%s (%s)" % (tg_one(w[1], 60), w[2]) for w in pc.windows()[:20])
+
+    def _bg_window(self, pc, name):
+        t = str(name or "").strip().lower()
+        if pc.bg and pc.u.IsWindow(pc.bg["h"]) and (not t or t == pc.bg["name"] or t in pc.title(pc.bg["h"]).lower()):
+            return pc.bg["h"]  # its title may change while we work in it
+        if not t:
+            raise ToolError("say which window (part of its title). Open now: " + self._bg_open_list(pc))
+        ws = pc.windows()
+        hit = next((w for w in ws if t in w[1].lower()), None) or next((w for w in ws if t in w[2]), None)
+        if hit is None:
+            raise ToolError("no open window has «%s» in its title. Open now: %s" % (t[:100], self._bg_open_list(pc)))
+        return hit[0]
+
+    def _bg_check(self, pc, h):
+        if not h or not pc.u.IsWindow(h):
+            raise ToolError("that window is closed")
+        if pc.pid(h) == os.getpid():
+            raise ToolError("that is the 5belan window itself, which only the user may use")
+        exe, up = pc.exe(h)
+        if up:
+            raise ToolError("this program runs as administrator, so Windows does not let you use it. Tell the user if the job needs it.")
+        if exe in PC_TERMINALS or (exe == "explorer.exe" and pc.cls(h) == "#32770"):
+            raise ToolError("terminals, the registry editor and the Run box cannot be used in the background; use run_command or `computer`")
+
+    def _bg_do(self, pc, a):
+        d, bg, el = a.get("do"), pc.bg, None
+        h = bg["h"]
+        if a.get("el") is not None:
+            try:
+                if int(a["el"]) < 1:
+                    raise IndexError
+                el = bg["els"][int(a["el"]) - 1]
+            except (IndexError, TypeError, ValueError):
+                raise ToolError("there is no control number %s in the last list of this window; look again (actions=[])" % a.get("el"))
+        if d == "press":
+            if el is not None:
+                if el[2] == "list box":  # an open list takes the keyboard away from the user, so it is only read
+                    r = pc.uia("act", ("options", el[4], None, h), timeout=5)
+                    if isinstance(r, list) and r:
+                        return "Options of «%s»: %s. Pick one with do=text, el=%s and the option's name." % (el[3][:60], " | ".join(tg_one(x, 60) for x in r[:120]), a["el"])
+                if int(a.get("count") or 1) < 2:
+                    r = pc.uia("act", ("press", el[4], None, h), timeout=4)
+                    if r == "disabled":
+                        raise ToolError("«%s» is disabled" % el[3][:80])
+                    if r:
+                        return
+                x, y = el[0], el[1]
+            else:
+                try:
+                    x, y = float(a["x"]), float(a["y"])
+                except (KeyError, TypeError, ValueError):
+                    raise ToolError("press needs el, or x and y (0-1000)")
+                if not bg["rect"]:
+                    raise ToolError("look at the window first (actions=[])")
+                if not (0 <= x <= 1000 and 0 <= y <= 1000):
+                    raise ToolError("coordinates are 0-1000 on both axes, not pixels")
+                l, t, r, b = bg["rect"]
+                x, y = int(min(r - 1, l + x * (r - l) / 1000.0)), int(min(b - 1, t + y * (b - t) / 1000.0))
+            at = h
+            for w in pc.popups(h):
+                l, t, r, b = pc.wrect(w)
+                if l <= x < r and t <= y < b:
+                    at = w
+            pc.post_click(at, x, y, a.get("count") or 1)
+        elif d == "text":
+            t = str(a.get("text") if a.get("text") is not None else "")
+            if el is None:
+                raise ToolError("text needs el: the number of the field")
+            if el[2] == "password field" and t.strip() not in self.pc_said:
+                raise ToolError("this is a password field and the user did not give this password in the chat. Do not type it; ask the user to type it.")
+            r = pc.uia("act", ("text", el[4], t, h), timeout=4)
+            if r == "disabled":
+                raise ToolError("«%s» is disabled" % el[3][:80])
+            if not r:
+                raise ToolError("«%s» cannot be filled in the background (or it has no such option); use `computer`" % el[3][:80])
+        elif d == "key":
+            try:
+                vks = pc_parse_keys(a.get("text"))
+            except ValueError as e:
+                raise ToolError("unknown key: %s" % e)
+            if len(vks) != 1 or vks[0] not in (0x0D, 0x09, 0x1B, 0x20, 0x08, 0x2E, 0x24, 0x23, 0x21, 0x22, 0x25, 0x26, 0x27, 0x28):
+                raise ToolError("only single keys work in the background; for shortcuts use a menu or `computer`")
+            pc.post_key((pc.popups(h) or [h])[-1], vks[0])
+        elif d == "scroll":
+            if not pc.uia("act", ("scroll", el[4] if el else None, (a.get("direction") or "down") != "up", h), timeout=4):
+                raise ToolError("nothing in this window can be scrolled that way; use key pagedown or `computer`")
+        elif d == "wait":
+            end = time.time() + max(0.2, min(30.0, float(a.get("seconds") or 1)))
+            while time.time() < end and not (self.stop_event is not None and self.stop_event.is_set()):
+                time.sleep(0.1)
+        elif d == "ask":
+            q = str(a.get("text") or "").strip()
+            if not q:
+                raise ToolError("text is missing: what you want to do")
+            if self.confirm is None or not self.confirm("خبيلان يشتغل بجهازك ويستأذنك", q):
+                raise ToolError("the user did NOT allow this: «%s». Do not do it, and do not look for another way to do it. Finish without it and tell the user." % q[:300])
+        elif d == "open":
+            raise ToolError("open must be the first action")
+        else:
+            raise ToolError("unknown action: %s" % d)
+
+    def background_app(self, a):
+        if not self.pc_on or not PC_SUPPORTED:
+            raise ToolError("computer control is switched off")
+        acts = a.get("actions")
+        acts = [] if acts is None else acts
+        if not isinstance(acts, list) or any(not isinstance(x, dict) for x in acts):
+            raise ToolError("actions must be a list of objects such as {\"do\": \"press\", \"el\": 3}")
+        if len(acts) > PC_MAX_ACTIONS:
+            raise ToolError("at most %d actions in one call" % PC_MAX_ACTIONS)
+        with PC_LOCK:
+            if PC_OWNER["runner"] not in (None, self):
+                raise ToolError("another chat is controlling the computer right now. Wait for it to finish, or tell the user.")
+            PC_OWNER["runner"] = self
+        pc = PcControl.get()
+        pc.dpi()
+        if pc.locked():
+            raise ToolError("the computer is LOCKED (or a Windows security prompt is showing). Stop here and tell the user to unlock it (or answer the prompt) "
+                            "and then write «كمّل».")
+        pc.keep_awake(True)
+        was = pc.front()
+        todo = list(acts)
+        if todo and todo[0].get("do") == "open":
+            t = str(todo.pop(0).get("text") or "").strip().strip('"')
+            if not t:
+                raise ToolError("text is missing: what to open")
+            h = pc.open_behind(os.path.expandvars(os.path.expanduser(t)))
+            if h is None:
+                raise ToolError("«%s» was opened but no new window came up; it may have used a window that was already open. Open now: %s" % (t[:120], self._bg_open_list(pc)))
+            if todo:
+                raise ToolError("«%s» is open now as «%s». Look at it first (actions=[]), then act." % (t[:120], pc.title(h)[:120]))
+        elif not todo and not str(a.get("window") or "").strip() and not pc.bg:
+            return "Open windows (give part of the title as window): " + (self._bg_open_list(pc) or "none")
+        else:
+            h = self._bg_window(pc, a.get("window"))
+        self._bg_check(pc, h)
+        if pc.bg is None or pc.bg["h"] != h:
+            pc.bg = {"h": h, "rect": None, "els": [], "name": ""}
+        pc.bg["name"] = str(a.get("window") or "").strip().lower() or pc.bg["name"]
+        pc.els = []
+        if pc.u.IsIconic(h):
+            pc.u.ShowWindow(h, 4)  # a minimized window draws nothing: open it behind all others
+            pc.u.SetWindowPos(h, 1, 0, 0, 0, 0, 0x13)
+            time.sleep(0.5)
+        stop, done, err, notes = self.stop_event, len(acts) - len(todo), "", []
+        for x in todo:
+            if stop is not None and stop.is_set():
+                break
+            try:
+                self._bg_check(pc, h)
+                notes.append(self._bg_do(pc, x))
+                done += 1
+            except ToolError as e:
+                err = "action %d (%s): %s" % (done + 1, x.get("do"), e)
+                break
+            time.sleep(0.25)
+        if stop is not None and stop.is_set():
+            raise ToolError("stopped by the user")
+        if acts:
+            time.sleep(0.4)  # programs need a moment to draw what just happened
+        if err:
+            L = ["Error: %s%s" % (err, (" (%d of %d actions were done before it)" % (done, len(acts))) if len(acts) > 1 else "")]
+        else:
+            L = [("OK: %d of %d actions done." % (done, len(acts))) if acts else "OK."]
+        L += [x for x in notes if x]
+        now = pc.front()
+        if now and was and now != was and pc.u.IsWindow(was) and pc.pid(now) == pc.pid(h) != pc.pid(was):
+            pc.bg["owe"] = was  # the program came to the front by itself
+        if pc.bg.get("owe") and not pc.popups(h):  # an open menu would close, so only after it
+            if pc.u.IsWindow(pc.bg["owe"]) and now and pc.pid(now) == pc.pid(h):
+                pc.u.SetForegroundWindow(pc.bg["owe"])  # give the user their window back
+            pc.bg["owe"] = None
+        if not pc.u.IsWindow(h) or not pc.u.IsWindowVisible(h):
+            pc.bg = None
+            return "\n".join(L + ["The window is closed now. Open windows: " + self._bg_open_list(pc)])
+        pops = pc.popups(h)
+        img, rect = pc.window_shot(h, pops)
+        pc.bg["rect"] = rect
+        self.pc_last = pc.jpeg(img)
+        self.images = [self.pc_last]
+        L.append("Picture of the window «%s» (%s) attached. Coordinates are 0-1000 of this picture." % (tg_one(pc.title(h) or pc.cls(h), 120), pc.exe(h)[0]))
+        if max(hi - lo for lo, hi in img.getextrema()) < 6:
+            L.append("NOTE: the picture is empty: this program does not draw itself in the background. Work from the list of controls, or use `computer`.")
+        for w in pops:
+            if pc.title(w):
+                L.append("A smaller window of this program is open on top of it: «%s»." % tg_one(pc.title(w), 100))
+        l, t, r, b = rect
+        rows, texts, pc.bg["els"] = [], [], []
+        for i, (cx, cy, typ, nm, val, on) in enumerate(pc.uia("els", pops[::-1] + [h]) or []):
+            if not (l <= cx < r and t <= cy < b) or not (nm or typ in ("text field", "password field", "number field")):
+                continue
+            if typ == "text":
+                if len(texts) < 60 and len(nm) > 1 and nm not in texts:
+                    texts.append(nm)
+                continue
+            if any(abs(cx - e[0]) < 3 and abs(cy - e[1]) < 3 and nm == e[3] for e in pc.bg["els"][-12:]):
+                continue
+            pc.bg["els"].append((cx, cy, typ, nm, i))
+            rows.append("[%d] %s «%s»%s%s @%d,%d" % (len(rows) + 1, typ, tg_one(nm, 70), (" = «%s»" % tg_one(val, 60)) if val else "", "" if on else " (disabled)",
+                                                     (cx - l) * 1000 // (r - l), (cy - t) * 1000 // (b - t)))
+            if len(rows) >= 130:
+                break
+        if rows:
+            L.append("Controls of the window (number for el, position in 0-1000):\n" + "\n".join(rows))
+        if texts:
+            L.append("Texts in the window: " + " | ".join(tg_one(x, 70) for x in texts))
+        return "\n".join(L)
+
 
 # ---------------------------------------------------------------- connected services (remote MCP servers over HTTP)
 # The user pastes a server address (for example Zid's personal MCP URL). The address is a secret, like a password: it is kept in
@@ -5640,6 +6180,7 @@ class McpHttp:
         self.ready = False
         self._id = 0
         self._lock = threading.Lock()
+        self.joining = threading.Lock()
 
     def _post(self, obj, timeout):
         head = {"Content-Type": "application/json", "Accept": "application/json, text/event-stream", "User-Agent": "5belan/" + APP_VERSION}
@@ -5880,7 +6421,8 @@ class McpTools:
                 raise ToolError("the user refused this change, so nothing was done. Do not repeat it unless the user asks again.")
         try:
             c = mcp_client(s)
-            c.connect(self.stop_event)
+            with c.joining:  # two reads at the same time must not both open a session
+                c.connect(self.stop_event)
             r = c.request("tools/call", {"name": t["name"], "arguments": args}, timeout=180, stop=self.stop_event)
         except Exception as e:
             raise ToolError(mcp_scrub(e, s) + (" (the change may or may not have happened: read the current data before trying again)" if write else ""))
@@ -5896,8 +6438,46 @@ class McpTools:
         if not text and r.get("structuredContent") is not None:
             text = json.dumps(r["structuredContent"], ensure_ascii=False)
         text = mcp_scrub(text or "(empty result)", s)
-        self.mcp_seen = (self.mcp_seen + [text[:6000]])[-6:]
+        self.mcp_seen.append(text[:6000])
+        del self.mcp_seen[:-12]
         return ("Error: " if r.get("isError") else "") + text
+
+
+# Tools that only look at something: several of them in one step run together. Everything else runs one by one, in the model's order.
+SHARED_TOOLS = {"list_folder", "read_file", "grep", "find_files", "search_files", "web_search", "read_url", "dictionary_lookup", "analyze_file"}
+SHARED_MAX = 6
+
+
+def run_together(runner, calls):
+    """Run several read-only calls at the same time; their results in the same order. Returns at once when the user presses stop."""
+    out = ["Error: stopped by the user"] * len(calls)
+    left, lock, done = list(range(len(calls))), threading.Lock(), threading.Semaphore(0)
+    stopped = lambda: runner.stop_event is not None and runner.stop_event.is_set()
+
+    def go():
+        while True:
+            with lock:
+                if not left or stopped():
+                    return
+                i = left.pop(0)
+            try:
+                res = runner.run(calls[i]["name"], calls[i]["args"])
+            except Exception as e:
+                res = "Error: %s" % e
+            with lock:
+                out[i] = res
+            done.release()
+
+    for _ in range(min(SHARED_MAX, len(calls))):
+        threading.Thread(target=go, daemon=True).start()
+    got = 0
+    while got < len(calls):
+        if done.acquire(timeout=0.1):
+            got += 1
+        elif stopped():
+            break
+    with lock:
+        return list(out)
 
 
 class ToolRunner(McpTools, PcTool):
@@ -5970,6 +6550,10 @@ class ToolRunner(McpTools, PcTool):
         self.journal.append(dict(op=op, t=time.time(), **kw))
 
     # ----- helpers
+    def shared(self, name):
+        """True for a call that only reads, so it can run next to others."""
+        return name in SHARED_TOOLS or (name in self.mcp_table and not self.mcp_writes(name))
+
     def tools(self):
         out = []
         mcp_ = self.mcp_specs()
@@ -6149,6 +6733,9 @@ class ToolRunner(McpTools, PcTool):
             return "تثبيت مكتبات بايثون: %s" % ", ".join(str(x) for x in (a.get("packages") or []))
         if name == "run_command":
             return "تشغيل أمر: %s" % _cut(a.get("command", "") or "", 300)
+        if name == "background_app":
+            acts = [x for x in (a.get("actions") or []) if isinstance(x, dict)]
+            return "بالخلفية: " + (" ".join(str(a.get("why") or "").split()) or "، ".join(self.pc_describe(x) for x in acts[:3]) or "يشوف نافذة %s" % a.get("window", ""))[:160]
         if name == "computer":
             acts = [x for x in (a.get("actions") or []) if isinstance(x, dict)]
             return "الجهاز: " + (" ".join(str(a.get("why") or "").split()) or "، ".join(self.pc_describe(x) for x in acts[:3]) or "يشوف الشاشة")[:160]
@@ -6338,7 +6925,7 @@ class ToolRunner(McpTools, PcTool):
         except Exception:
             return ("Error: the arguments are not valid JSON (probably cut off because they were too long). Send a shorter command: "
                     "write big scripts to a file with write_file, then run that file.")
-        if self.plan_first and (name in MUTATING_TOOLS or (name == "computer" and args.get("actions")) or self.mcp_writes(name)) and not self.plan_ok:
+        if self.plan_first and (name in MUTATING_TOOLS or (name in ("computer", "background_app") and args.get("actions")) or self.mcp_writes(name)) and not self.plan_ok:
             return ("Error: plan mode is ON. Call submit_plan first with your steps and wait for the user's approval "
                     "before changing anything.")
         mapping = {
@@ -6378,6 +6965,7 @@ class ToolRunner(McpTools, PcTool):
             mapping["open_in_chrome"] = self.open_in_chrome
         if self.pc_on:
             mapping["computer"] = self.computer
+            mapping["background_app"] = self.background_app
         if self.terminal_ok:
             mapping["open_terminal"] = self.open_terminal
         if self.followup is not None:
@@ -6642,11 +7230,11 @@ class ToolRunner(McpTools, PcTool):
         if _is_text_file(p):
             return self._read_lines(p, a)
         key = (p, os.path.getmtime(p))
-        if key not in self.cache:
+        text = self.cache.get(key)
+        if text is None:
             if len(self.cache) >= 4:
                 self.cache.clear()
-            self.cache[key] = read_document(p)
-        text = self.cache[key]
+            text = self.cache[key] = read_document(p)
         try:
             start = max(0, int(a.get("start") or 0))
         except Exception:
@@ -6661,12 +7249,12 @@ class ToolRunner(McpTools, PcTool):
     def _read_lines(self, p, a):
         """A code/text file by lines, numbered like cat -n, so edits and references can point at exact lines."""
         key = ("lines", p, os.path.getmtime(p))
-        if key not in self.cache:
+        lines = self.cache.get(key)
+        if lines is None:
             if len(self.cache) >= 6:
                 self.cache.clear()
             text, _enc = _read_text_enc(p)
-            self.cache[key] = text.splitlines()
-        lines = self.cache[key]
+            lines = self.cache[key] = text.splitlines()
         n = len(lines)
 
         def as_int(v, d):
@@ -7724,6 +8312,7 @@ TOOL_GROUPS = {
     "open_program": ("computer", "فتح برامج ومواقع"),
     "open_in_chrome": ("computer", "فتح برامج ومواقع"),
     "computer": ("pc", "التحكم بالجهاز"),
+    "background_app": ("pc", "التحكم بالجهاز"),
     "open_terminal": ("shell", "تشغيل أوامر على الجهاز"),
     "browser_open": ("browser", "التصفّح"),
     "browser_read": ("browser", "التصفّح"),
@@ -7800,7 +8389,7 @@ _SUMMARY_KEYS = {
     "write_file": "write", "edit_file": "write", "save_notes": "write", "make_dir": "mkdir",
     "move_path": "delete", "delete_path": "delete", "run_command": "cmd", "run_python": "py", "pip_install": "pip",
     "browser_open": "browse", "browser_read": "browse_x", "browser_click": "browse_x", "browser_type": "browse_x", "browser_back": "browse_x",
-    "open_program": "open", "open_in_chrome": "open", "computer": "pc", "open_terminal": "cmd", "submit_plan": "plan", "schedule_followup": "followup", "todo_write": "plan", "start_background": "cmd", "read_background": "cmd", "stop_background": "cmd",
+    "open_program": "open", "open_in_chrome": "open", "computer": "pc", "background_app": "pc", "open_terminal": "cmd", "submit_plan": "plan", "schedule_followup": "followup", "todo_write": "plan", "start_background": "cmd", "read_background": "cmd", "stop_background": "cmd",
 }
 _SUMMARY_TEXT = {
     "read": ("قرأ ملف", "قرأ %d ملفات"), "analyze": ("حلّل ملف", "حلّل %d ملفات"),
@@ -7970,7 +8559,7 @@ def rtl_direction_option():
     return opt
 
 
-APP_VERSION = "2.50.0"
+APP_VERSION = "2.51.0"
 DEFAULT_UPDATE_URL = "https://raw.githubusercontent.com/not-sal/5belan/main/update.json"  # set once, e.g. https://raw.githubusercontent.com/OWNER/REPO/main/update.json
 UPDATE_ALLOWED_EXT = {".py", ".png", ".ico", ".txt", ".json", ".md"}
 UPDATE_SOURCE_FILE = os.path.join(BASE_DIR, "update_source.txt")
@@ -22950,6 +23539,7 @@ class App(QMainWindow):
             box.setText("تشغّل تحكم خبيلان بجهازك؟")
             box.setInformativeText(
                 "بعدها إذا طلبت منه شي يحتاج جهازك، يشوف الشاشة ويستخدم الماوس والكيبورد في أي برنامج، بدون ما يسألك على كل ضغطة.\n\n"
+                "• في البرامج اللي تسمح يشتغل بالخلفية، فيظل الماوس والكيبورد لك، وتشوف خطواته في المحادثة\n"
                 "• يشتغل في كل المحادثات، وحتى لو أرسلت له من تليقرام والجهاز شغال ومو مقفل\n"
                 "• صور شاشتك وقت الشغل تنرسل لـ DeepSeek عشان يفهمها، فسكّر أي شي خاص ما تبيه يطلع\n"
                 "• يستأذنك قبل الدفع والإرسال والحذف إذا ما طلبتها أنت\n"
@@ -24460,7 +25050,8 @@ class App(QMainWindow):
                 if think != "off":
                     asst["reasoning_content"] = reasoning
                 messages.append(asst)
-                for c in calls:
+                ready = {}  # results of reads that already ran together
+                for ci, c in enumerate(calls):
                     if run.stop_event.is_set():
                         messages.append({"role": "tool", "tool_call_id": c["id"], "content": "Error: stopped by the user"})
                         continue
@@ -24473,8 +25064,15 @@ class App(QMainWindow):
                         runner.last_diff = ""
                         if c["name"] != "todo_write":
                             put("now", runner.describe(c["name"], c["args"]))
-                        result = runner.run(c["name"], c["args"])
-                        hr_ = hash(result) if c["name"] != "computer" else hash((result, runner.pc_last))
+                        if ci not in ready and runner.shared(c["name"]):
+                            n_ = ci
+                            while n_ < len(calls) and runner.shared(calls[n_]["name"]):
+                                n_ += 1  # up to the first call that changes something: what comes after it must see the change
+                            if n_ - ci > 1:
+                                put("now", "ينفذ %d مع بعض: %s" % (n_ - ci, runner.describe(c["name"], c["args"])))
+                                ready.update(zip(range(ci, n_), run_together(runner, calls[ci:n_])))
+                        result = ready.pop(ci) if ci in ready else runner.run(c["name"], c["args"])
+                        hr_ = hash(result) if c["name"] not in ("computer", "background_app") else hash((result, runner.pc_last))
                         seen[sig] = (cnt_ + 1 if hr_ == last_ else 1, hr_)  # only the same answer again counts as repeating
                     failed = result.startswith("Error")
                     diff_ = "" if failed else (getattr(runner, "last_diff", "") or "")
