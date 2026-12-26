@@ -114,6 +114,8 @@ def usage_cost(model, u, ts=None):
     # web searches and page reads were billed per use until 2026-11-18 04:00 UTC; after that they are only token cost
     if isinstance(stu, dict) and (ts if ts else time.time()) < SERVER_TOOL_FREE_FROM:
         usd += sum(int(stu.get(k) or 0) for k in ("tool_search", "tool_fetch", "tool_image_search")) * WEB_SEARCH_USD
+    if isinstance(stu, dict):  # the app's own calls to the Search / Fetch API are still billed per request
+        usd += int(stu.get("api_calls") or 0) * WEB_SEARCH_USD
     return usd, pt, out, hit
 THINKING_LEVELS = ["off", "low", "high", "max"]
 
@@ -2414,6 +2416,11 @@ def tools_prompt(runner):
             "WEB: you can search the web and read pages (" + ("built in" if runner.web_builtin else "web_search and read_url") + "). "
             "Search whenever the answer depends on recent or changing facts (news, prices, versions, laws, schedules) or you are not "
             "sure; prefer official and recent sources and say where the information came from.")
+    if runner.can_search_images():
+        parts.append(
+            "FINDING PICTURES: search_images finds REAL pictures on the web and shows them in the chat: use it when the user wants to see what "
+            "something looks like, wants photos of a real person, place or product, or asks what a picture is, where it comes from or for similar "
+            "ones (give the saved path of the attached picture). generate_image is for new, invented pictures.")
     if runner.allow_computer:
         parts.append("COMPUTER: open_program opens an app/file/folder; open_in_chrome opens a URL or runs a Google search in the user's own Chrome.")
     if runner.pc_on:
@@ -3791,6 +3798,79 @@ def ds_web_fetch(url, key=None):
     return str(d.get("content") or "")
 
 
+IMAGE_FOUND_MAX = 32 * 1024 * 1024
+IMAGE_MIN_SCORE = 1.2
+
+
+def ds_image_search(query="", image=None, count=6, key=None):
+    """DeepSeek image search: by text, or by a picture ({"base64"|"url", "region"}) with an optional text."""
+    body = {"type": "image_to_image" if image else "text_to_image", "count": max(1, min(50, int(count)))}
+    if query:
+        body["query"] = str(query)[:1000]
+    if image:
+        body["image"] = image
+    for attempt in range(3):
+        try:
+            return _ds_post_json("/v1/tools/search", body, key=key, timeout=90).get("results") or []
+        except RuntimeError as e:
+            if attempt == 2 or not re.match(r"DeepSeek HTTP (429|5\d\d)", str(e)):
+                raise
+            time.sleep(1.5 * (attempt + 1))
+
+
+def image_for_search(path):
+    """A picture file as the JPEG (base64) the image search takes: upright, at most 2048 px, without its metadata."""
+    from PIL import Image, ImageOps
+    try:
+        with Image.open(path) as im:
+            im = ImageOps.exif_transpose(im).convert("RGBA")
+    except Exception:
+        raise ToolError("this file is not a picture that can be opened: " + os.path.basename(path))
+    if min(im.size) < 10:
+        raise ToolError("the picture is too small (at least 10 pixels per side)")
+    im.thumbnail((2048, 2048))
+    flat = Image.new("RGB", im.size, "white")
+    flat.paste(im, mask=im.getchannel("A"))
+    buf = io.BytesIO()
+    flat.save(buf, "JPEG", quality=90)
+    return base64.b64encode(buf.getvalue()).decode("ascii")
+
+
+def fetch_found_image(info, stem, stop_event=None):
+    """Download one search result into stem + extension. The image service often answers 502 for a moment, so try again
+    and take the thumbnail when the full picture does not come. Returns the path, or None."""
+    from PIL import Image
+    links = [u for u in (info.get("url"), info.get("thumbnail_url")) if str(u or "").startswith("https://")]
+    for u in links:
+        for attempt in range(4):
+            if stop_event is not None and stop_event.is_set():
+                return None
+            try:
+                with urllib.request.urlopen(urllib.request.Request(u, headers={"User-Agent": "5belan"}), timeout=30) as r:
+                    data = r.read(IMAGE_FOUND_MAX + 1)
+                if len(data) > IMAGE_FOUND_MAX:
+                    break
+                with Image.open(io.BytesIO(data)) as im:
+                    fmt = im.format
+                    im.load()
+                    if fmt in ("JPEG", "PNG", "GIF"):
+                        p = stem + {"JPEG": ".jpg", "PNG": ".png", "GIF": ".gif"}[fmt]
+                        with open(p, "wb") as f:
+                            f.write(data)
+                    else:  # WebP and others: saved as PNG / JPEG, which every program (Word, PowerPoint...) opens
+                        alpha = im.mode in ("RGBA", "LA", "PA") or "transparency" in im.info
+                        p = stem + (".png" if alpha else ".jpg")
+                        im.convert("RGBA" if alpha else "RGB").save(p, **({} if alpha else {"quality": 92}))
+                return p
+            except urllib.error.HTTPError as e:
+                if e.code < 500 and e.code != 429:
+                    break
+            except (urllib.error.URLError, OSError, ValueError, SyntaxError):
+                pass  # network trouble or damaged data: once more
+            time.sleep(0.6 * (attempt + 1))
+    return None
+
+
 def speech_text(body):
     """The part of a reply worth reading aloud: no code, no file blocks, no links, shortened."""
     t = FILE_BLOCK_RE.sub(" ", body or "")
@@ -3817,6 +3897,23 @@ WEB_FN_TOOLS = [
         "name": "read_url",
         "description": "Read a web page (or an online PDF) and return its main text. Use it on links from web_search or links the user gave.",
         "parameters": {"type": "object", "properties": {"url": {"type": "string"}}, "required": ["url"]}}},
+]
+
+
+IMAGE_SEARCH_TOOLS = [
+    {"type": "function", "function": {
+        "name": "search_images",
+        "description": ("Find real pictures on the web (DeepSeek image search) and show them to the user in the chat. Search by text (query), or "
+                        "find similar pictures / where a picture comes from by giving a picture (image), optionally with a query and a region "
+                        "of it. The pictures are saved in the chat's work folder."),
+        "parameters": {"type": "object", "properties": {
+            "query": {"type": "string", "description": "What to look for: specific, and in ENGLISH unless the topic only exists in another language "
+                                                         "(Arabic place names often match poorly). Optional when image is given."},
+            "image": {"type": "string", "description": "Optional picture to search with: a saved file path (attachment, work folder, allowed folder) or an http(s) link."},
+            "region": {"type": "array", "items": {"type": "number"},
+                       "description": "Optional part of the picture to search: [x_min, y_min, x_max, y_max], each from 0 to 1."},
+            "count": {"type": "integer", "description": "How many pictures, 1-8 (default 4)."},
+        }}}},
 ]
 
 
@@ -6554,6 +6651,9 @@ class ToolRunner(McpTools, PcTool):
         """True for a call that only reads, so it can run next to others."""
         return name in SHARED_TOOLS or (name in self.mcp_table and not self.mcp_writes(name))
 
+    def can_search_images(self):
+        return bool(self.work_dir and (self.web_builtin or self.web_fn))
+
     def tools(self):
         out = []
         mcp_ = self.mcp_specs()
@@ -6575,6 +6675,8 @@ class ToolRunner(McpTools, PcTool):
             out += TRANSLATE_TOOLS
         if self.web_fn:
             out += WEB_FN_TOOLS
+        if self.can_search_images():
+            out += IMAGE_SEARCH_TOOLS
         if self.allow_computer:
             out += COMPUTER_TOOLS
         if self.pc_on:
@@ -6701,6 +6803,8 @@ class ToolRunner(McpTools, PcTool):
             return "حفظ مصطلحات في القاموس: %s" % "، ".join(list((a.get("terms") or {}).keys())[:5])
         if name == "web_search":
             return "بحث في الويب: %s" % a.get("query", "")
+        if name == "search_images":
+            return "بحث صور: %s" % (a.get("query") or ("صور تشبه " + os.path.basename(str(a.get("image", "")))))
         if name == "read_url":
             return "قراءة صفحة: %s" % a.get("url", "")
         if name == "list_folder":
@@ -6960,6 +7064,8 @@ class ToolRunner(McpTools, PcTool):
                             "glossary_save": self.glossary_save})
         if self.web_fn:
             mapping.update({"web_search": self.web_search, "read_url": self.read_url})
+        if self.can_search_images():
+            mapping["search_images"] = self.search_images
         if self.allow_computer:
             mapping["open_program"] = self.open_program
             mapping["open_in_chrome"] = self.open_in_chrome
@@ -7179,6 +7285,60 @@ class ToolRunner(McpTools, PcTool):
             if r.get("url"):
                 self.found_sources.append((str(r.get("title") or r["url"])[:120], r["url"]))
         return ("Web results for «%s»:\n%s" % (q, "\n".join(lines))) if lines else "No results for «%s»." % q
+
+    def search_images(self, a):
+        q = " ".join(str(a.get("query") or "").split())
+        src = str(a.get("image") or "").strip()
+        if not q and not src:
+            raise ToolError("give a query or an image")
+        image = None
+        if src:
+            image = {"url": src} if re.match(r"^https?://", src, re.I) else {"base64": image_for_search(self._any_file(src))}
+            if a.get("region"):
+                try:
+                    box = [min(1.0, max(0.0, float(x))) for x in a["region"]]
+                except (TypeError, ValueError):
+                    box = []
+                if len(box) != 4 or box[2] <= box[0] or box[3] <= box[1]:
+                    raise ToolError("region must be [x_min, y_min, x_max, y_max] between 0 and 1")
+                image["region"] = dict(zip(("x_min", "y_min", "x_max", "y_max"), box))
+        try:
+            n = max(1, min(8, int(a.get("count") or 4)))
+        except (TypeError, ValueError):
+            n = 4
+        if self.progress:
+            self.progress("أدوّر صور…")
+        res = [r for r in ds_image_search(q, image, n + 2) if isinstance(r.get("image"), dict)]  # two spare ones for pictures that do not load
+        if self.on_cost:
+            self.on_cost(1)
+        if not res:
+            return "No pictures found."
+        if not image:  # DeepSeek scores each result 0-3; wrong pictures come back below 1 when nothing fits
+            res = [r for r in res if float(r.get("rerank_score") or 0) >= IMAGE_MIN_SCORE]
+            if not res:
+                return ("Nothing was shown: only unrelated pictures came back for «%s». Search once more with a more specific query in English "
+                        "(full name, city, kind of picture)." % q)
+        os.makedirs(self.work_dir, exist_ok=True)
+        base = os.path.join(self.work_dir, "found_%s_" % uuid.uuid4().hex[:6])
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(4) as ex:
+            got = list(ex.map(lambda x: fetch_found_image(x[1]["image"], base + str(x[0]), self.stop_event), enumerate(res, 1)))
+        lines, shown = [], 0
+        for r, p in zip(res, got):
+            if shown >= n:
+                break
+            if p:
+                shown += 1
+                if self.show_image:
+                    self.show_image(p)
+            text = re.sub(r"\s+", " ", str(r["image"].get("image_alt") or "") + " | " + str(r.get("snippet") or "")).strip(" |")[:300]
+            lines.append("- %s\n  %s\n  page: %s\n  %s" % (os.path.basename(p) if p else "(picture did not load)", str(r.get("title") or "")[:150],
+                                                          r.get("url", ""), text))
+            if p and r.get("url"):
+                self.found_sources.append((str(r.get("title") or r["url"])[:120], r["url"]))
+        head = ("%d picture(s) found and already shown to the user, in this order. Do not paste picture links; say briefly what they are, name the "
+                "files, and mention the source pages. They belong to their owners." % shown) if shown else "The search worked but no picture could be loaded; give the user the page links."
+        return head + "\n" + "\n".join(lines)
 
     def read_url(self, a):
         url = str(a.get("url") or "").strip()
@@ -8324,6 +8484,7 @@ TOOL_GROUPS = {
     "deepseek_read_url": ("web", "البحث في الويب"),
     "web_search": ("web", "البحث في الويب"),
     "read_url": ("web", "البحث في الويب"),
+    "search_images": ("web", "البحث في الويب"),
     "generate_image": ("image", "صنع الصور"),
     "decompile_apk": ("reverse", "الهندسة العكسية"),
     "add_text_to_image": ("image", "صنع الصور"),
@@ -8559,7 +8720,7 @@ def rtl_direction_option():
     return opt
 
 
-APP_VERSION = "2.51.0"
+APP_VERSION = "2.52.0"
 DEFAULT_UPDATE_URL = "https://raw.githubusercontent.com/not-sal/5belan/main/update.json"  # set once, e.g. https://raw.githubusercontent.com/OWNER/REPO/main/update.json
 UPDATE_ALLOWED_EXT = {".py", ".png", ".ico", ".txt", ".json", ".md"}
 UPDATE_SOURCE_FILE = os.path.join(BASE_DIR, "update_source.txt")
@@ -16804,6 +16965,9 @@ TOUR_STEPS = [
     {"id": "mcp", "target": "nav:الربط والدعم", "title": "اربط متجرك",
      "body": "من «ربط الخدمات» الصق رابط MCP (مثل رابط متجرك في زد)، وبعدها خبيلان يقرأ طلباتك ومنتجاتك ويعدّل فيها بطلبك.\n"
              "• يستأذنك قبل أي تعديل، إلا لو غيّرتها بنفسك\n• يشتغل حتى من تليقرام"},
+    {"id": "imgsearch", "target": "", "title": "يدوّر لك صور",
+     "body": "اطلب منه صور حقيقية من النت وتطلع لك في المحادثة:\n• «ورني صور الدرعية القديمة»\n"
+             "• أرفق صورة وقل «دوّر لي زيها» أو «وش هذي ومن وين؟»\nتحت كل صورة: فتح، حفظ باسم، المجلد."},
     {"id": "done", "target": "", "title": "جاهز! 🎉",
      "body": "جرّب الحين، مثلاً:\n«ارسم لي شعار لمقهى اسمه سمرة»\n«ترجم الملف المرفق للعربي»\n«وش أخبار سعر الذهب اليوم؟»\n\n"
              "وترجع للجولة متى ما بغيت من «الربط والدعم ← الجولة التعريفية»."},
@@ -24683,7 +24847,7 @@ class App(QMainWindow):
             runner.web_builtin = web_ and think != "off" and model not in NO_BUILTIN_WEB
             runner.web_fn = web_ and not runner.web_builtin
             runner.on_cost = lambda n_, r_=run, m_=model: self.q.put(
-                ("usage", (m_, {"prompt_tokens": 0, "completion_tokens": 0, "server_tool_use": {"tool_search": n_}}, time.time()), r_))
+                ("usage", (m_, {"prompt_tokens": 0, "completion_tokens": 0, "server_tool_use": {"api_calls": n_}}, time.time()), r_))
         if runner is not None:
             runner.llm = self.make_llm(key, lambda u, m_=None: self.q.put(("usage", (m_ or MODELS[0], u, time.time()), run)))
         run.runner = runner
